@@ -262,6 +262,7 @@ await forEachStore("context formats", (spec) => {
     expect(records.filter((r) => r.kind === "relation").map((r) => r.labels)).toEqual([[], ["unsourced"]]);
 
     const learned = new Date();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
     const facts = { relations: [{ ...gc, evidence: [{ quote: "The gc pauses grow with the cache." }] }] };
     await graph.insert.text("The gc pauses grow with the cache.", {
       source_id: "obs:gc",

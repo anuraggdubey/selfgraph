@@ -2578,9 +2578,8 @@ async def retrieve(
     marked = hubs - set(seed_ids)
     order = None if rerank == "off" else partial(_rerank, graph, rerank, topic)
     facts = [x.id for group in (entities, relations, preferences, decisions) for x in group]
-    conflicts, sources = await asyncio.gather(
-        _conflicts(graph, ns, relations, as_of), _evidence_sources(graph, ns, facts, as_of)
-    )
+    conflicts = await _conflicts(graph, ns, relations, as_of)
+    sources = await _evidence_sources(graph, ns, facts, as_of)
     prompt, records = await _assemble(
         passages,
         entities,

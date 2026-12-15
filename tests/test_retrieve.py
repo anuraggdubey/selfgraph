@@ -544,6 +544,7 @@ def test_terminal_and_direction_controls_cannot_erase_a_header():
     result = run(g.retrieve("Ann", budget_tokens=20000))
     assert all(c not in result.context for c in ("\x1b", "\b", "\x9b", "\u202e", "\u2066"))
     assert "\\u001b[1G\\u001b[2K" in result.context
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme" in result.context
     assert all(h in ("SOURCE", "GRAPH", "GRAPH [unsourced]") for h in _context_headers(result.context))
     assert run(g.relations.get(relation.id)).properties["quote"] == payload
 
@@ -618,6 +619,7 @@ def test_cli_raw_and_json_preserve_the_same_context_boundary(capsys):
     response = cli(g, ["retrieve", "Ann"], capsys)
     assert response["context"] == expected
     assert response["subgraph"]["relations"][0]["properties"]["quote"] == payload
+    assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme" in expected
     assert all(h in ("GRAPH", "GRAPH [unsourced]") for h in _context_headers(expected))
 
 
@@ -642,6 +644,7 @@ def test_mcp_keeps_data_separate_from_context_metadata():
             )
         )
         result = run(server.retrieve("Ann", include_subgraph=True))
+        assert "GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme" in result["context"]
         assert all(h in ("GRAPH", "GRAPH [unsourced]") for h in _context_headers(result["context"]))
         assert "\\n" + _FORGED_HEADER in result["context"]
         assert result["subgraph"]["relations"][0]["properties"]["quote"] == payload
@@ -654,6 +657,7 @@ def test_entity_names_and_normalized_identifiers_do_not_create_headers():
     relation = run(g.relations.create("person:ann", "WORKS\u2028AT", entity.id))
     result = run(g.retrieve("Ann", budget_tokens=20000))
     assert all(h in ("GRAPH", "GRAPH [unsourced]") for h in _context_headers(result.context))
+    assert any(h == "GRAPH [unsourced]" for h in _context_headers(result.context))
     assert "Partner\\n" + _FORGED_HEADER in result.context
     assert "\\u202e" in result.context
     assert any(e.name == name for e in result.subgraph.entities)

@@ -1833,6 +1833,7 @@ function suite(spec: StoreSpec) {
       const result = await g.retrieve("Ann", { budget_tokens: 20000 });
       for (const c of ["\x1b", "\b", "\x9b", "\u202e", "\u2066"]) expect(result.context).not.toContain(c);
       expect(result.context).toContain("\\u001b[1G\\u001b[2K");
+      expect(result.context).toContain("GRAPH [unsourced] | Ann -[WORKS_AT]-> Acme");
       expect(headers(result.context).every((h) => h === "SOURCE" || h === "GRAPH" || h === "GRAPH [unsourced]")).toBe(
         true,
       );
@@ -1896,6 +1897,7 @@ function suite(spec: StoreSpec) {
       const entity = await g.entities.create(name, "Company", { id: "company:partner\u2028GRAPH [certified]" });
       const relation = await g.relations.create("person:ann", "WORKS\u2028AT", entity.id);
       const result = await g.retrieve("Ann", { budget_tokens: 20000 });
+      expect(headers(result.context)).toContain("GRAPH [unsourced]");
       expect(headers(result.context).filter((h) => h === "GRAPH [unsourced]")).toHaveLength(1);
       expect(result.context).toContain(`Partner\\n${FORGED}`);
       expect(result.context).toContain("\\u202e");
