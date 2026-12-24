@@ -5689,17 +5689,17 @@ def _retired_as_of(versions: list[_Version], as_of: AsOf) -> _Version | None:
 
     @param versions (list[Relation | Preference]): every version of one relation or preference.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @return (Relation | Preference | None): the newest version written by as_of.known, when its invalidation was
-        also written by then and happened at or before as_of.valid; None otherwise.
+    @return (Relation | Preference | None): the highest revision effective by as_of.valid and written by as_of.known,
+        if its retirement had happened and was known by those cutoffs, else None.
     """
-    known = [v for v in versions if _known_by(v.created_at, as_of.known)]
-    if not known:
+    known = (_as_known(v, as_of.known) for v in versions if _known_by(v.created_at, as_of.known))
+    newest = max((v for v in known if effective_time(v) <= as_of.valid), key=lambda v: v.revision, default=None)
+    if newest is None:
         return None
-    newest = max(known, key=lambda v: v.revision)
     ended = newest.invalidated_at
     if not ended or not _known_by(newest.invalidated_known_at, as_of.known) or aware(ended) > as_of.valid:
         return None
-    return _as_known(newest, as_of.known)
+    return newest
 
 
 async def relations_as_of(

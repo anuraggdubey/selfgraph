@@ -2220,6 +2220,22 @@ function suite(spec: StoreSpec): void {
     expect((await g.relations.versions(GLOBEX))[0]!.invalidated_by).toBe(ACME);
   });
 
+  it("reassertion keeps the earlier retirement in historical lists", async () => {
+    const g = await graph();
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: at(2020) });
+    await g.relations.end(ACME, { at: at(2021) });
+    const listed = async (year: number) => {
+      const page = await g.relations.list({ as_of: at(year), include_invalidated: true });
+      return page.items.map((r) => [r.revision, r.invalidated_at]);
+    };
+
+    expect(await listed(2022)).toEqual([[1, at(2021)]]);
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: at(2023) });
+    expect(await listed(2022)).toEqual([[1, at(2021)]]);
+    expect((await g.relations.list({ as_of: at(2022) })).items).toEqual([]);
+    expect(await listed(2023)).toEqual([[2, null]]);
+  });
+
   it("end needs a time after the start and a current relation", async () => {
     const g = await graph();
     await insert(g, [annAt("acme", 2020)]);

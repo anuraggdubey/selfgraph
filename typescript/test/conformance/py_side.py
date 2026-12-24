@@ -6079,6 +6079,9 @@ async def supersede(graph):
         except ValidationError as exc:
             out["ended"].append([exc.code, exc.field, str(exc)])
     out["ended_evidence"] = [[e.source_id, e.quote] for e in (await fixing.relations.evidence(advises.id)).items]
+    await fixing.relations.create("person:ann", "ADVISES", "company:acme", event_time="2023-01-01")
+    gap = await fixing.relations.list(type="ADVISES", as_of="2022-01-01", include_invalidated=True)
+    out["retired_before_reassertion"] = [[r.revision, _serde.json_iso(r.invalidated_at)] for r in gap.items]
     return out
 
 

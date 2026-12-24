@@ -5773,18 +5773,25 @@ export function pickAsOf<T extends Relation | Preference>(
  *
  * @param versions (readonly T[]): every version of one relation or preference.
  * @param asOf (AsOf): the valid time, and the time the graph knew it by.
- * @return (T | null): the newest version written by asOf.known, when its invalidation was also written by then and
- *   happened at or before asOf.valid; null otherwise.
+ * @return (T | null): the highest revision effective by asOf.valid and written by asOf.known, if its retirement
+ *   had happened and was known by those cutoffs, else null.
  */
 function retiredAsOf<T extends Relation | Preference>(versions: readonly T[], asOf: AsOf): T | null {
-  const known = versions.filter((v) => knownBy(v.created_at, asOf.known));
-  if (!known.length) return null;
-  const newest = known.reduce((a, b) => (b.revision > a.revision ? b : a));
+  const at = epochMicros(asOf.valid);
+  let newest: T | null = null;
+  for (const version of versions) {
+    if (!knownBy(version.created_at, asOf.known)) continue;
+    const known = asKnown(version, asOf.known);
+    if (epochMicros(effectiveTime(known)) <= at && (newest === null || known.revision > newest.revision)) {
+      newest = known;
+    }
+  }
+  if (newest === null) return null;
   const ended = newest.invalidated_at;
-  if (!ended || !knownBy(newest.invalidated_known_at, asOf.known) || epochMicros(ended) > epochMicros(asOf.valid)) {
+  if (!ended || !knownBy(newest.invalidated_known_at, asOf.known) || epochMicros(ended) > at) {
     return null;
   }
-  return asKnown(newest, asOf.known);
+  return newest;
 }
 
 /**

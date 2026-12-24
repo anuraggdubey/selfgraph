@@ -528,6 +528,7 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         contradiction: "supersede",
       });
       expect(mask(fromTs)).toEqual(mask(fromPy));
+      expect(fromTs).toMatchObject({ retired_before_reassertion: [[1, "2021-01-01T00:00:00Z"]] });
       const ended = Object.values((fromTs as { versions: Record<string, unknown[][]> }).versions).map((v) => v[0]![3]);
       expect(ended.filter((at) => at !== null).sort()).toEqual(["2022-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]);
       expect((fromTs as { undated_correction: unknown[][] }).undated_correction.map((v) => v[2])).toEqual([

@@ -921,6 +921,22 @@ def test_end_retires_a_relation_with_no_successor_and_reads_after_the_end_skip_i
     assert run(g.relations.versions(later.id))[0].invalidated_by == acme.id
 
 
+def test_reassertion_keeps_the_earlier_retirement_in_historical_lists():
+    g = graph()
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
+    run(g.relations.end(acme.id, at=utc(2021)))
+
+    def listed(year):
+        page = run(g.relations.list(as_of=utc(year), include_invalidated=True))
+        return [(r.revision, r.invalidated_at) for r in page.items]
+
+    assert listed(2022) == [(1, utc(2021))]
+    run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2023)))
+    assert listed(2022) == [(1, utc(2021))]
+    assert run(g.relations.list(as_of=utc(2022))).items == []
+    assert listed(2023) == [(2, None)]
+
+
 def test_end_needs_a_time_after_the_start_and_a_current_relation(capsys):
     g = employment_graph("end-bad")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))
