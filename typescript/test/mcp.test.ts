@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import { HINTS, mcpWarningHints, WARNING_HINTS } from "../src/errors.js";
@@ -121,6 +124,26 @@ type InsertReply = {
   truncated: boolean;
   warning_hints?: Record<string, string>;
 };
+
+it("use_namespace leaves the namespace of the worktree", async () => {
+  const root = mkdtempSync(join(tmpdir(), "repo-"));
+  mkdirSync(join(root, ".git"));
+  const home = process.cwd();
+  process.chdir(root);
+  try {
+    const active = async () => (await mcpOk<{ active: string }>("list_namespaces", {})).active;
+    await configure({ namespace: uniqueNs("mcp_tree"), namespace_from: "worktree" });
+    const start = await active();
+    expect(start).toContain(":worktree:repo-");
+    const other = uniqueNs("mcp_ns_other");
+    expect(await mcpOk("use_namespace", { namespace: other })).toMatchObject({ previous: start });
+    await close();
+    expect(await active()).toBe(other);
+  } finally {
+    process.chdir(home);
+    rmSync(root, { recursive: true });
+  }
+});
 
 it("list_namespaces and use_namespace switch every tool to another graph on the same store", async () => {
   const first = uniqueNs("mcp_ns_first");
@@ -307,7 +330,7 @@ it("insert tools send ids and counts unless full_result", async () => {
   await configure({ namespace: uniqueNs("mcp_insert_page") });
   const small = await mcpOk<InsertReply>("insert_facts", { facts: A_KNOWS_B });
   expect([small.counts, small.truncated]).toEqual([
-    { entities: 2, relations: 1, preferences: 0, decisions: 0, warnings: 0, merges: 0 },
+    { entities: 2, relations: 1, preferences: 0, decisions: 0, held: 0, warnings: 0, merges: 0 },
     false,
   ]);
   expect([small.entities, small.relations]).toEqual([["t:a", "t:b"], ["relation:ab"]]);
@@ -357,7 +380,22 @@ it("insert reply keeps one warning of each code", () => {
     ...Array.from({ length: page + 10 }, (_, i) => ({ code: "a", message: String(i) })),
     { code: "b", message: "last" },
   ];
-  const empty = { entities: [], relations: [], preferences: [], decisions: [], merges: [], source_diff: null };
+  const empty = {
+    entities: [],
+    relations: [],
+    preferences: [],
+    decisions: [],
+    merges: [],
+    held: [],
+    source_diff: null,
+  };
+  const held = Array.from({ length: page + 4 }, (_, i) => ({ kind: "relation", quote: String(i) }));
+  const cut = boundedInsert({ ...empty, held, warnings: [] });
+  expect([cut.held, (cut.counts as InsertReply["counts"]).held, cut.truncated]).toEqual([
+    held.slice(0, page),
+    page + 4,
+    true,
+  ]);
   const kept = boundedInsert({ ...empty, warnings }) as Omit<InsertReply, "warnings"> & { warnings: typeof warnings };
   expect(kept.warnings.map((w) => w.message)).toEqual([
     ...Array.from({ length: page - 1 }, (_, i) => String(i)),
@@ -761,7 +799,10 @@ describe("MCP tools over Kuzu", () => {
       const tools = Object.fromEntries(
         (await client.listTools()).tools.map((t) => [t.name, t.inputSchema.properties as { facts: unknown }]),
       );
-      expect(tools.insert_text!.facts).toEqual({ anyOf: [tools.insert_facts!.facts, { type: "null" }] });
+      expect(tools.insert_text!.facts).toEqual({
+        description: expect.any(String),
+        anyOf: [tools.insert_facts!.facts, { type: "null" }],
+      });
     } finally {
       await client.close();
     }
@@ -1196,7 +1237,7 @@ describe("MCP tools over Kuzu", () => {
           errorLinks("invalid_argument"),
         ],
         ["create_entity", { name: "a" }, "invalid arguments: type: field required", { field: "type" }, {}],
-        ["list_entitys", {}, "unknown tool 'list_entitys'", {}, {}],
+        ["list_entitys", {}, "unknown tool 'list_entitys'; did you mean 'list_entities'?", {}, {}],
       ] as const) {
         const res = await client.callTool({ name: tool, arguments: args });
         expect(res.isError).toBe(true);

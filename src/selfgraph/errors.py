@@ -48,6 +48,8 @@ ErrorCode = Literal[
     "merge_order",
     "invalid_cursor",
     "invalid_resolver_decision",
+    "unbound_variable",
+    "unsupported_plan",
     "read_only_query",
     "remote_code_disabled",
     "profile_required",
@@ -168,6 +170,14 @@ HINTS: dict[ErrorCode, str] = {
     "invalid_resolver_decision": (
         "A custom entity resolver returned a bad decision. Return a `ResolutionDecision` whose target is one "
         "of the offered entities, with a confidence and a reason."
+    ),
+    "unbound_variable": (
+        "The query plan uses a variable that its `nodes` and `relations` do not declare. Declare it there, or use one "
+        "of the variables the message lists."
+    ),
+    "unsupported_plan": (
+        "A query plan reads one node, or one relation between two different nodes, and only the fields the message "
+        "lists. Reshape the plan, or use `neighbors`, `find_path`, or `retrieve` for a longer path."
     ),
     "read_only_query": (
         "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to "
@@ -343,13 +353,18 @@ WARNING_HINTS: dict[str, str] = {
     "property_type_mismatch": (
         "A property value does not match its declared type. Write the value as the declared type."
     ),
+    "property_rule_violation": (
+        "A property value breaks a rule its schema declares: `enum`, `minimum`, `maximum`, or `pattern`. Write a "
+        "value the message allows, or ask the user to change the rule."
+    ),
     "cardinality_violation": (
         "An entity has fewer relations of a type in this insert than the schema's `min_count`. Add the "
         "missing relations, or check the schema with the user."
     ),
     "contradiction": (
-        "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact "
-        "holds; when the newer one replaces the older, contradiction mode `supersede` retires the older."
+        "A relation breaks `max_count` against the graph, or a merge left opposite stances on one value, and "
+        "both facts stay current. Decide which fact holds; when the newer one replaces the older, contradiction "
+        "mode `supersede` retires the older."
     ),
     "contradiction_out_of_order": (
         "A relation just written ranks among the oldest at an endpoint, so it was stored as history, already "
@@ -542,8 +557,9 @@ _MCP_WARNING_HINTS: dict[str, str] = {
 }
 _CORE_WARNING_HINTS: dict[str, str] = {
     "contradiction": (
-        "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact "
-        "holds; the older fact stays current, and the user can restart the server with `--tools write` to retire it."
+        "A relation breaks `max_count` against the graph, or a merge left opposite stances on one value, and "
+        "both facts stay current. Decide which fact holds; the older fact stays current, and the user can restart "
+        "the server with `--tools write` to retire it."
     ),
     "preference_value_changed": (
         "A preference gave a subject's key a new value, and the preferences with other values stay current; "
@@ -698,10 +714,16 @@ class NotFoundError(SelfGraphError):
 class ConflictError(SelfGraphError):
     code: ErrorCode = "already_exists"
 
-    def __init__(self, object_type: str, object_id: str) -> None:
+    def __init__(self, object_type: str, object_id: str, message: str | None = None) -> None:
+        """An error for a write that conflicts with a stored object.
+
+        @param object_type (str): the object type, such as "Entity".
+        @param object_id (str): the id of the stored object.
+        @param message (str | None): a message that replaces the default one.
+        """
         self.object_type = object_type
         self.object_id = object_id
-        super().__init__(f"{object_type} {object_id!r} already exists")
+        super().__init__(message or f"{object_type} {object_id!r} already exists")
 
 
 class SetupError(SelfGraphError):

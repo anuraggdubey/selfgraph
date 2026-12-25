@@ -101,13 +101,13 @@ export interface EntityResolver {
 }
 
 /**
- * Score two strings by Jaro-Winkler similarity over code points, with the prefix bonus capped at four.
+ * Score two strings by Jaro similarity over code points.
  *
  * @param a (string): the first string.
  * @param b (string): the second string.
  * @return (number): the similarity in [0, 1].
  */
-export function jaroWinkler(a: string, b: string): number {
+function jaroSimilarity(a: string, b: string): number {
   if (a === b) return 1;
   const x = Array.from(a);
   const y = Array.from(b);
@@ -137,9 +137,22 @@ export function jaroWinkler(a: string, b: string): number {
     if (x[i] !== y[j]) transposed++;
     j++;
   }
-  const jaro = (matches / la + matches / lb + (matches - transposed / 2) / matches) / 3;
+  return (matches / la + matches / lb + (matches - transposed / 2) / matches) / 3;
+}
+
+/**
+ * Score two strings by Jaro-Winkler similarity over code points, with the prefix bonus capped at four.
+ *
+ * @param a (string): the first string.
+ * @param b (string): the second string.
+ * @return (number): the similarity in [0, 1].
+ */
+export function jaroWinkler(a: string, b: string): number {
+  const jaro = jaroSimilarity(a, b);
+  const x = Array.from(a);
+  const y = Array.from(b);
   let prefix = 0;
-  for (let i = 0; i < Math.min(PREFIX_LIMIT, la, lb); i++) {
+  for (let i = 0; i < Math.min(PREFIX_LIMIT, x.length, y.length); i++) {
     if (x[i] !== y[i]) break;
     prefix++;
   }
@@ -162,7 +175,7 @@ export function tokenJaccard(a: string, b: string): number {
   return shared / (ta.size + tb.size - shared);
 }
 
-const folded = (s: string): string => fold(pyStrip(s));
+const folded = (s: string): string => fold(ids.cleanName(s));
 
 /**
  * Score two entity names lexically: the higher of folded Jaro-Winkler and token Jaccard.
@@ -202,7 +215,7 @@ function surfaceOf(name: string): Surface {
       counts.set(char, nth);
       held.add(`${char}\u0000${nth}`);
     }
-    hit = { folded: form, length: held.size, counts, held, words: nameTokens(ids.spellSymbols(name)) };
+    hit = { folded: form, length: held.size, counts, held, words: nameTokens(ids.spellSymbols(ids.cleanName(name))) };
     if (surfaceCache.size >= FORMS_CACHE_LIMIT) surfaceCache.clear();
     surfaceCache.set(name, hit);
   }
@@ -306,26 +319,52 @@ function gateOf(name: string): [string[], string[], string[]] {
 }
 
 /**
+ * Report whether two folded words are close enough to be one word misspelled, not two words that start alike.
+ *
+ * @param a (string): the first word.
+ * @param b (string): the second word.
+ * @param threshold (number): the similarity to reach.
+ * @return (boolean): true when Jaro similarity reaches the threshold, or Jaro-Winkler does and at most one letter in six of the longer word, or one letter of a shorter word, has no match in the other.
+ */
+function misspelled(a: string, b: string, threshold: number): boolean {
+  if (jaroSimilarity(a, b) >= threshold) return true;
+  const longest = Math.max(cpLen(a), cpLen(b));
+  const left = Array.from(b);
+  let shared = 0;
+  for (const char of a) {
+    const at = left.indexOf(char);
+    if (at < 0) continue;
+    left.splice(at, 1);
+    shared++;
+  }
+  return longest - shared <= Math.max(1, Math.floor(longest / 6)) && jaroWinkler(a, b) >= threshold;
+}
+
+/**
  * Report whether every word has a counterpart among the other name's words: a word one of the two starts with, or one whose Jaro-Winkler similarity reaches the threshold.
  *
  * @param mine (string[]): the folded words that need a counterpart.
  * @param others (string[]): the other name's folded words.
  * @param threshold (number): the per-word similarity a counterpart needs.
+ * @param strict (boolean): also require a similar word to pass misspelled.
  * @return (boolean): true when every word has a counterpart.
  */
-function covered(mine: string[], others: string[], threshold: number): boolean {
-  return mine.every((w) => others.some((o) => w.startsWith(o) || o.startsWith(w) || jaroWinkler(w, o) >= threshold));
+function covered(mine: string[], others: string[], threshold: number, strict: boolean): boolean {
+  const alike = (w: string, o: string): boolean =>
+    strict ? misspelled(w, o, threshold) : jaroWinkler(w, o) >= threshold;
+  return mine.every((w) => others.some((o) => w.startsWith(o) || o.startsWith(w) || alike(w, o)));
 }
 
 /**
- * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II to XXXIX) differ (Bobby Tables Jr and Bobby Tables, Henry VII and Henry VIII), when their + and # symbols or word-leading dots differ (C, C++, and C#; .NET and NET), when both have single letters and those differ (Model A and Model B, CompanyA and CompanyB), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not.
+ * Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity. Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and Employee2, Project 12 and Project 13, GPT-4 and GPT-4o), when their generational suffixes (Jr, Sr, II to XXXIX) differ (Bobby Tables Jr and Bobby Tables, Henry VII and Henry VIII), when their + and # symbols or word-leading dots differ (C, C++, and C#; .NET and NET), when both have single letters and those differ (Model A and Model B, CompanyA and CompanyB), or when both have several words and a word of the shorter name (of either, at equal length) has no counterpart in the other, so Katherine Zorkfuzzy and Katherine Zorkdefault differ while Jon Smithers and Jonathan Smithers do not. A strict check, for a merge no LLM confirms, also tells apart one-word names and words that only start alike, so Austria and Australia differ while Microsoft and Microsft do not.
  *
  * @param a (string): the first name.
  * @param b (string): the second name.
  * @param threshold (number): the per-word Jaro-Winkler similarity that counts as the same word.
+ * @param strict (boolean): also require similar words to pass misspelled.
  * @return (boolean): true when a similarity or LLM merge between the names is not allowed.
  */
-export function distinctNames(a: string, b: string, threshold: number = DEFAULT_THRESHOLD): boolean {
+export function distinctNames(a: string, b: string, threshold: number = DEFAULT_THRESHOLD, strict = false): boolean {
   const wordsA = words(a);
   const wordsB = words(b);
   const [digitsA, lettersA, suffixesA] = distinguishers(a);
@@ -333,10 +372,11 @@ export function distinctNames(a: string, b: string, threshold: number = DEFAULT_
   const same = (x: string[], y: string[]): boolean => x.length === y.length && x.every((t, i) => t === y[i]);
   if (!same(digitsA, digitsB) || !same(suffixesA, suffixesB)) return true;
   if (lettersA.length > 0 && lettersB.length > 0 && !same(lettersA, lettersB)) return true;
+  if (wordsA.length === 1 && wordsB.length === 1) return strict && !misspelled(wordsA[0]!, wordsB[0]!, threshold);
   if (wordsA.length < 2 || wordsB.length < 2) return false;
   return (
-    (wordsA.length <= wordsB.length && !covered(wordsA, wordsB, threshold)) ||
-    (wordsB.length <= wordsA.length && !covered(wordsB, wordsA, threshold))
+    (wordsA.length <= wordsB.length && !covered(wordsA, wordsB, threshold, strict)) ||
+    (wordsB.length <= wordsA.length && !covered(wordsB, wordsA, threshold, strict))
   );
 }
 
@@ -346,7 +386,7 @@ const candidateId = (candidate: ParsedEntityInput): string =>
 /**
  * Report whether an alias may merge two entities on its own in the default resolver. An alias that starts with a determiner or is written all in lowercase is kept on the entity for display and lookups, but does not trigger an alias or fuzzy merge by itself.
  *
- * @param alias (string): the raw alias.
+ * @param alias (string): the cleaned alias.
  * @return (boolean): true when the alias may participate in default resolution.
  */
 function mergeableAlias(alias: string): boolean {
@@ -360,10 +400,10 @@ function mergeableAlias(alias: string): boolean {
  * Filter aliases to those allowed to trigger a default-resolver merge.
  *
  * @param aliases (readonly string[]): the entity's aliases.
- * @return (string[]): the mergeable aliases, in order.
+ * @return (string[]): the mergeable aliases, cleaned, in order.
  */
 function mergeableAliases(aliases: readonly string[]): string[] {
-  return aliases.filter(mergeableAlias);
+  return aliases.map(ids.cleanName).filter(mergeableAlias);
 }
 
 /**
@@ -470,7 +510,7 @@ function formsOf(name: string, aliases: readonly string[], collapse = true): Rea
   let forms = formsCache.get(key);
   if (forms === undefined) {
     if (formsCache.size >= FORMS_CACHE_LIMIT) formsCache.clear();
-    forms = new Set([name, ...aliases].map((f) => (collapse ? fold(pySplit(f).join(" ")) : folded(f))));
+    forms = new Set([name, ...aliases].map((f) => (collapse ? fold(pySplit(ids.cleanName(f)).join(" ")) : folded(f))));
     formsCache.set(key, forms);
   }
   return forms;
@@ -632,7 +672,7 @@ export class DefaultResolver implements EntityResolver {
         const sim = scored(mine, form, this.threshold);
         if (sim <= best || sim < this.threshold || mine.folded === form.folded) continue;
         if ((i && genericAlias(a, pair)) || (j && genericAlias(b, pair))) continue;
-        if (!distinctNames(a, b, this.threshold)) best = sim;
+        if (!distinctNames(a, b, this.threshold, true)) best = sim;
       }
     }
     return best;
@@ -711,7 +751,7 @@ function lookupMatch(name: string, form: string, bare: string, ent: Entity, fuzz
     return { entity: ent, score: ALIAS_CONFIDENCE, matched: "name" };
   }
   if ([...forms].some((f) => plain(f) === bare)) return { entity: ent, score: ALIAS_CONFIDENCE, matched: "alias" };
-  if (fuzzy && !distinctNames(name, ent.name)) {
+  if (fuzzy && !distinctNames(name, ent.name, DEFAULT_THRESHOLD, true)) {
     const score = nameSimilarity(name, ent.name);
     if (score >= DEFAULT_THRESHOLD) return { entity: ent, score, matched: "similarity" };
   }
@@ -2657,7 +2697,7 @@ async function moveRetired(
  * @param schema (ParsedSchema | null): active schema.
  * @param decision ([number, string]): confidence and reason.
  * @param sourceId (string | null): source of the merge.
- * @param contradiction (string): contradiction handling mode.
+ * @param contradiction (string): "supersede" settles contradictions on moved facts, "warn" keeps both and reports them, and "off" skips the check.
  * @param caps (ReadonlyMap<string, ops.RelationCap> | null): relation limits.
  * @return (Promise<InsertResult>): merged facts, warnings, and merge record.
  */
@@ -2878,15 +2918,37 @@ export async function mergeEntities(
     if (ridOf(items[i]![0]) === rid) await runner.deleteEdges(ns, rid);
   }
   for (const pid of oldPids) if (moved.get(pid) === pid) await runner.deleteEdges(ns, pid);
+  const settle = contradiction === "supersede";
   const settlementWarnings: InsertWarning[] = [];
+  const targets = new Set([...rewritten.relations.map(ridOf), ...retired.map(([rw]) => rw.original.id as string)]);
+  const left = rids.filter((rid) => !targets.has(rid));
+  const started = merges[0]!.created_at.getTime() >= absorbed.created_at.getTime() ? merges[0]!.rewrites : [];
+  const begun = started.filter((rw) => rw.kind === "relation");
+  const versions = await ops.relationVersions(runner, ns, [
+    ...new Set(begun.filter((rw) => rw.existed).map((rw) => rw.id)),
+  ]);
+  const since = toIso(merges[0]!.created_at)!;
+  const wasCurrent = new Set(
+    [...versions].flatMap(([rid, edges]) => {
+      const before = edges.filter((e) => (e.props.created_at as string) < since);
+      before.sort((a, b) => ops.revisionOf(b) - ops.revisionOf(a));
+      return before.length && before[0]!.props.invalidated_at == null ? [rid] : [];
+    }),
+  );
+  const fresh = new Set(
+    begun
+      .filter((rw) => !wasCurrent.has(rw.id))
+      .map((rw) => ridOf(parseOrThrow(RelationInput, rw.original, "relation"))),
+  );
   const relations = await ops.upsertRelations(runner, ns, items, null, at, {
-    contradiction,
-    caps,
+    contradiction: settle ? "supersede" : "off",
+    caps: settle ? caps : null,
     warnings: settlementWarnings,
     via: [...raw.values()].map((rows, i) =>
       rows.map((row) => ops.movedVia(row, statementsOf(resolution, items[i]![0]))),
     ),
     values: [...raw.values()].map((rows) => rows.map(ops.evidenceValues)),
+    replaces: new Map(left.map((rid) => [rid, fresh.has(rid) ? undefined : liveIds.get(rid)])),
   });
   const preferences = await ops.upsertPreferences(
     runner,
@@ -2900,7 +2962,7 @@ export async function mergeEntities(
   const renamed = new Map([...[...evidence.keys()].map((rid, i) => [rid, ridOf(items[i]![0])] as const), ...moved]);
   const ended = [...current, ...prefs.values()].filter((v) => !v.is_current);
   await ops.retireMoved(runner, ns, ended, renamed, at);
-  if (contradiction === "supersede") {
+  if (settle) {
     for (const pref of preferences) {
       const current = await ops.getPreference(runner, ns, pref.id);
       if (current) {
@@ -2929,15 +2991,14 @@ export async function mergeEntities(
   for (const tid of [...tids].sort(comparePy))
     if (moved.get(tid) !== tid) await ops.deleteMovedTrace(runner, ns, tid, touching.get(tid));
   for (const pid of oldPids) if (moved.get(pid) !== pid) await runner.deleteEdges(ns, pid);
-  const targets = new Set([...rewritten.relations.map(ridOf), ...retired.map(([rw]) => rw.original.id as string)]);
-  for (const rid of rids.filter((r) => !targets.has(r))) {
+  for (const rid of left) {
     await ops.deleteEvidence(runner, ns, rid);
     await runner.deleteEdges(ns, rid);
   }
   await runner.deleteNodes(ns, L_PROFILE, [profile]);
   await ops.deleteEvidence(runner, ns, absorbedId);
   await ops.deleteEntityNodes(runner, ns, [absorbedId]);
-  return {
+  const result: InsertResult = {
     source_id: null,
     source_version: null,
     created_at: at,
@@ -2947,15 +3008,46 @@ export async function mergeEntities(
     decisions,
     warnings: [
       ...mergeWarnings(merges),
-      ...settlementWarnings,
-      ...resolution.warnings.map((w) => ({ ...w, source_id: sourceId })),
+      ...[...settlementWarnings, ...resolution.warnings].map((w) => ({ ...w, source_id: sourceId })),
     ],
+    held: [],
     merges,
     tiers: {},
     source_diff: null,
     status: "unchanged",
     outcomes: noOutcomes(),
   };
+  if (contradiction === "warn") await warnConflicts(runner, ns, [result], sourceId, caps);
+  return result;
+}
+
+/**
+ * Add to the last of some merges a warning for each conflict the facts they moved are left in once all are done.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param results (readonly InsertResult[]): what each merge returned, in order.
+ * @param sourceId (string | null): the insert that made the merges, which the warnings name.
+ * @param caps (ReadonlyMap<string, ops.RelationCap> | null): the schema's relation limits.
+ * @return (Promise<void>): nothing.
+ */
+async function warnConflicts(
+  runner: Runner,
+  ns: string,
+  results: readonly InsertResult[],
+  sourceId: string | null,
+  caps: ReadonlyMap<string, ops.RelationCap> | null,
+): Promise<void> {
+  const written = (record: Relation | Preference, res: InsertResult) =>
+    epochMicros(record.created_at) === epochMicros(res.created_at);
+  const relations = results.flatMap((res) => res.relations.filter((r) => written(r, res)));
+  const preferences = results.flatMap((res) => {
+    const survivor = res.merges[0]!.survivor_id;
+    return res.preferences.filter((p) => written(p, res) && [p.subject_entity, p.value_entity].includes(survivor));
+  });
+  const [moved, stated] = [ops.uniqueById(relations), ops.uniqueById(preferences)];
+  const found = await ops.movedConflicts(runner, ns, moved, stated, caps);
+  results.at(-1)!.warnings.push(...found.map((w) => ({ ...w, source_id: sourceId })));
 }
 
 /**
@@ -3337,6 +3429,8 @@ async function tagEvidence(
  * @param bridges (ReadonlyArray<[string, string, string, number, string]>): each candidate, its target, another entity it matched, and that match's confidence and reason.
  * @param schema (ParsedSchema | null): the active schema, for type compatibility.
  * @param sourceId (string | null): the inserted source, if any.
+ * @param contradiction (string): "warn" reports the contradictions the merges leave, "off" skips the check.
+ * @param caps (ReadonlyMap<string, ops.RelationCap> | null): the schema's relation limits.
  * @return (InsertResult[]): one result per merge made.
  */
 export async function mergeBridges(
@@ -3345,6 +3439,8 @@ export async function mergeBridges(
   bridges: ReadonlyArray<[string, string, string, number, string]>,
   schema: ParsedSchema | null,
   sourceId: string | null,
+  contradiction = "off",
+  caps: ReadonlyMap<string, ops.RelationCap> | null = null,
 ): Promise<InsertResult[]> {
   const parent = new Map<string, string>();
   const results: InsertResult[] = [];
@@ -3360,13 +3456,15 @@ export async function mergeBridges(
       continue;
     }
     try {
-      results.push(await mergeEntities(runner, ns, survivor, absorbed, schema, [confidence, reason], sourceId));
+      const decision: [number, string] = [confidence, reason];
+      results.push(await mergeEntities(runner, ns, survivor, absorbed, schema, decision, sourceId));
     } catch (err) {
       if (!(err instanceof ValidationError) || err.code !== "relation_certified") throw err;
       continue;
     }
     parent.set(absorbed, survivor);
   }
+  if (contradiction === "warn" && results.length) await warnConflicts(runner, ns, results, sourceId, caps);
   return results;
 }
 

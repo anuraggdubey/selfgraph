@@ -43,6 +43,10 @@ export const HINTS = {
     "The cursor is malformed or does not match this listing. Restart the listing without a cursor, then pass its returned `next_cursor` unchanged with the same filters.",
   invalid_resolver_decision:
     "A custom entity resolver returned a bad decision. Return a `ResolutionDecision` whose target is one of the offered entities, with a confidence and a reason.",
+  unbound_variable:
+    "The query plan uses a variable that its `nodes` and `relations` do not declare. Declare it there, or use one of the variables the message lists.",
+  unsupported_plan:
+    "A query plan reads one node, or one relation between two different nodes, and only the fields the message lists. Reshape the plan, or use `neighbors`, `find_path`, or `retrieve` for a longer path.",
   read_only_query:
     "`run_cypher` runs a single read. Write through the typed tools instead. Do not reword the query to get a write past the guard.",
   remote_code_disabled:
@@ -126,10 +130,12 @@ export const WARNING_HINTS: Readonly<Record<string, string>> = {
     "A relation endpoint is not one of the types the schema allows. Check the relation's direction and its endpoints.",
   missing_required_property: "A required property is absent or null. Add the property to the facts.",
   property_type_mismatch: "A property value does not match its declared type. Write the value as the declared type.",
+  property_rule_violation:
+    "A property value breaks a rule its schema declares: `enum`, `minimum`, `maximum`, or `pattern`. Write a value the message allows, or ask the user to change the rule.",
   cardinality_violation:
     "An entity has fewer relations of a type in this insert than the schema's `min_count`. Add the missing relations, or check the schema with the user.",
   contradiction:
-    "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact holds; when the newer one replaces the older, contradiction mode `supersede` retires the older.",
+    "A relation breaks `max_count` against the graph, or a merge left opposite stances on one value, and both facts stay current. Decide which fact holds; when the newer one replaces the older, contradiction mode `supersede` retires the older.",
   contradiction_out_of_order:
     "A relation just written ranks among the oldest at an endpoint, so it was stored as history, already invalidated. Check its `event_time` if it should be current.",
   relation_superseded:
@@ -221,7 +227,7 @@ const MCP_WARNING_HINTS: Readonly<Record<string, string>> = {
 };
 const CORE_WARNING_HINTS: Readonly<Record<string, string>> = {
   contradiction:
-    "A relation breaks `max_count` against the graph, and both relations stay current. Decide which fact holds; the older fact stays current, and the user can restart the server with `--tools write` to retire it.",
+    "A relation breaks `max_count` against the graph, or a merge left opposite stances on one value, and both facts stay current. Decide which fact holds; the older fact stays current, and the user can restart the server with `--tools write` to retire it.",
   preference_value_changed:
     "A preference gave a subject's key a new value, and the preferences with other values stay current; retrieve marks them as a conflict, newest first. Decide which holds; the older preference stays current, and the user can restart the server with `--tools write` to delete it.",
   entity_merged:
@@ -392,8 +398,15 @@ export class NotFoundError extends ObjectError {
 export class ConflictError extends ObjectError {
   static override readonly code: ErrorCode = "already_exists";
 
-  constructor(objectType: string, objectId: string) {
-    super(objectType, objectId, "already exists");
+  /**
+   * An error for a write that conflicts with a stored object.
+   *
+   * @param objectType (string): the object type, such as "Entity".
+   * @param objectId (string): the id of the stored object.
+   * @param message (string | undefined): a message that replaces the default one.
+   */
+  constructor(objectType: string, objectId: string, message?: string) {
+    super(objectType, objectId, "already exists", message);
   }
 }
 

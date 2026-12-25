@@ -31,7 +31,7 @@ from helpers import (
 import selfgraph
 import selfgraph.cli as cli_module
 from selfgraph._serde import from_iso
-from selfgraph.cli import _USAGE_CODES, _metadata, build_parser, main
+from selfgraph.cli import _USAGE_CODES, _metadata, build_parser, dispatch, main
 from selfgraph.errors import WARNING_HINTS, SelfGraphError, ValidationError, install_command
 from selfgraph.runtime import parse_time, read_json
 
@@ -42,6 +42,39 @@ def test_namespaces_prints_the_store_namespaces_and_the_active_one(capsys):
     out = cli(g, ["namespaces"], capsys)
     assert out["active"] == g.namespace
     assert {"namespace": g.namespace, "entities": 2, "relations": 1} in out["namespaces"]
+
+
+def test_commands_that_found_or_did_nothing_say_so_on_stderr_and_quiet_hides_it(capsys, tmp_path):
+    g = fresh_graph("cli-notes")
+    note, empty, code = tmp_path / "doc.md", tmp_path / "empty", tmp_path / "code"
+    note.write_text("Ann works at Acme.")
+    empty.mkdir()
+    code.mkdir()
+    (code / "m.py").write_text("def f():\n    pass\n")
+
+    def notes(graph, *argv):
+        assert run(dispatch(graph, build_parser().parse_args(argv))) == 0
+        return capsys.readouterr().err
+
+    assert notes(g, "code", "index", str(code)) == ""
+    drop = ("drop-namespace", "--yes", "--confirm")
+    unused = fresh_graph("cli-nope")
+    for graph, argv, text in (
+        (g, ("retrieve", "zebra", "--context-only"), "retrieve found no context: no_seeds_matched"),
+        (g, ("code", "index", str(empty), "--keep-missing"), "code index found no file it can index"),
+        (g, ("code", "impact", "file:m.py"), "'file:m.py' is a file, and impact found no calls to follow from it"),
+        (g, ("insert", "text", str(note)), f"{str(note)!r} is a file, and only its name is stored as the text"),
+        (unused, (*drop, unused.namespace), f"namespace {unused.namespace!r} holds nothing"),
+    ):
+        assert notes(graph, *argv).startswith(f"note: {text}"), argv
+        assert notes(graph, "-q", *argv) == ""
+    for argv in (
+        ("code", "impact", "function:m.py:f"),
+        ("code", "impact", "file:m.py", "--relation-type", "IMPORTS"),
+        ("insert", "text", str(tmp_path)),
+        (*drop, g.namespace),
+    ):
+        assert "note: " not in notes(g, *argv)
 
 
 def test_insert_facts_then_read(capsys, tmp_path):
@@ -73,6 +106,18 @@ def test_source_commands_list_get_retire_and_erase(capsys):
     assert cli(g, ["source", "retire", "wiki", "--at", "2024-01-01"], capsys)["source_id"] == "wiki"
     assert cli(g, ["source", "erase", "crm", "--yes"], capsys)["deleted_entities"] == 1
     assert [s["source_id"] for s in cli(g, ["source", "list"], capsys)["items"]] == ["wiki"]
+
+
+def test_source_check_lists_the_quotes_that_drifted_from_a_file(capsys, tmp_path):
+    g = fresh_graph("cli-source-check")
+    people = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}]
+    works = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
+    facts = {"entities": people, "relations": [{**works, "evidence": [{"source_id": "memo", "quote": "at Acme"}]}]}
+    run(g.insert.text("Ann works at Acme.", source_id="memo", facts=facts))
+    memo = tmp_path / "memo.txt"
+    memo.write_text("Now Ann works at Acme.", encoding="utf-8")
+    out = cli(g, ["source", "check", "memo", str(memo)], capsys)
+    assert (out["intact"], [d["status"] for d in out["drifted"]]) == (0, ["moved"])
 
 
 def test_entity_create_parses_props_and_aliases(capsys):
@@ -266,6 +311,26 @@ def test_closed_stdout_pipe_exits_141(capsys, tmp_path):
     )
     assert closed.stdout.strip() == "status=141"
     assert "BrokenPipeError" not in closed.stderr
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("unbuffered", ["", "1"])
+def test_a_note_stderr_cannot_take_leaves_the_result_and_exit_code(tmp_path, closed, unbuffered):
+    pytest.importorskip("kuzu")
+    base = [sys.executable, "-m", "selfgraph.cli", "--store", "kuzu", "--uri", str(tmp_path / "cli.kuzu")]
+    src = os.path.dirname(os.path.dirname(os.path.abspath(selfgraph.__file__)))
+    env = {**os.environ, "PYTHONPATH": src, "PYTHONUNBUFFERED": unbuffered}
+    for argv in (["retrieve", "zebra"], ["schema"]):
+        shown = subprocess.run([*base, *argv], capture_output=True, env=env)
+        assert shown.stderr.startswith(b"note: ")
+        if closed:
+            reader, stderr = os.pipe()
+            os.close(reader)
+        else:
+            stderr = os.open(os.devnull, os.O_RDONLY)
+        hidden = subprocess.run([*base, *argv], stdout=subprocess.PIPE, stderr=stderr, env=env)
+        os.close(stderr)
+        assert (hidden.returncode, hidden.stdout) == (shown.returncode, shown.stdout) == (0, shown.stdout)
 
 
 def test_get_of_a_missing_id_fails_like_delete(capsys, tmp_path):
@@ -834,16 +899,64 @@ def test_export_obsidian_refuses_a_non_empty_directory_and_force_removes_only_it
         "directory": str(vault),
         "notes": 2,
         "removed": 0,
+        "kept": [],
     }
-    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": ["Ann.md", "Bob.md"]}
+    recorded = {name: hashlib.sha256((vault / name).read_bytes()).hexdigest() for name in ("Ann.md", "Bob.md")}
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": recorded}
     (vault / "Mine.md").write_text("hand written")
     (tmp_path / "outside.md").write_text("outside")
-    (vault / ".selfgraph-export.json").write_text('{"notes": ["Ann.md", "Bob.md", "Mine2.md", "../outside.md"]}')
+    recorded |= {"Mine2.md": "", "../outside.md": hashlib.sha256(b"outside").hexdigest()}
+    (vault / ".selfgraph-export.json").write_text(json.dumps({"notes": recorded}))
     run(g.entities.delete("person:bob"))
 
     assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 1
     assert sorted(p.name for p in vault.iterdir()) == [".selfgraph-export.json", "Ann.md", "Mine.md"]
     assert (tmp_path / "outside.md").read_text() == "outside"
+
+
+def test_export_obsidian_force_keeps_and_names_an_edited_note_whose_entity_is_gone(capsys, tmp_path):
+    g = fresh_graph("export-edited")
+    run(g.entities.create("Ann", "Person"))
+    run(g.entities.create("Bob", "Person"))
+    vault = tmp_path / "vault"
+    cli(g, ["export", "obsidian", str(vault)], capsys)
+    with (vault / "Bob.md").open("a") as note:
+        note.write("my own line\n")
+    edited = (vault / "Bob.md").read_text()
+    run(g.entities.delete("person:ann"))
+    run(g.entities.delete("person:bob"))
+
+    result = {"directory": str(vault), "notes": 0, "removed": 1, "kept": ["Bob.md"]}
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == result
+    assert sorted(p.name for p in vault.iterdir()) == [".selfgraph-export.json", "Bob.md"]
+    assert (vault / "Bob.md").read_text() == edited
+
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == {**result, "removed": 0, "kept": []}
+    assert (vault / "Bob.md").read_text() == edited
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pipes and file modes are POSIX")
+def test_export_obsidian_force_keeps_a_stale_note_it_cannot_read_or_that_is_now_a_link_or_pipe(capsys, tmp_path):
+    g = fresh_graph("export-replaced")
+    names = ("Ann", "Bob", "Cy", "Dee", "Eve")
+    for name in names:
+        run(g.entities.create(name, "Person"))
+    vault = tmp_path / "vault"
+    cli(g, ["export", "obsidian", str(vault)], capsys)
+    for name in ("Ann", "Cy", "Dee"):
+        (vault / f"{name}.md").unlink()
+    (vault / "Ann.md").symlink_to("Bob.md")
+    (vault / "Cy.md").symlink_to("missing.md")
+    os.mkfifo(vault / "Dee.md")
+    (vault / "Eve.md").chmod(0)
+    for name in names:
+        run(g.entities.delete(f"person:{name.lower()}"))
+
+    kept = ["Ann.md", "Cy.md", "Dee.md", *(["Eve.md"] if os.geteuid() else [])]
+    result = {"directory": str(vault), "notes": 0, "removed": 5 - len(kept), "kept": kept}
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == result
+    assert sorted(p.name for p in vault.iterdir()) == [".selfgraph-export.json", *kept]
+    assert cli(g, ["export", "obsidian", str(vault), "--force"], capsys) == {**result, "removed": 0, "kept": []}
 
 
 def test_export_obsidian_creates_a_missing_directory_for_an_empty_namespace(capsys, tmp_path):
@@ -853,8 +966,9 @@ def test_export_obsidian_creates_a_missing_directory_for_an_empty_namespace(caps
         "directory": str(vault),
         "notes": 0,
         "removed": 0,
+        "kept": [],
     }
-    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": []}
+    assert json.loads((vault / ".selfgraph-export.json").read_text()) == {"notes": {}}
 
 
 def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(capsys, tmp_path):
@@ -864,9 +978,11 @@ def test_export_obsidian_force_skips_recorded_notes_behind_a_symlinked_folder(ca
     vault = tmp_path / "vault"
     vault.mkdir()
     (vault / "link").symlink_to(outside, target_is_directory=True)
-    (vault / ".selfgraph-export.json").write_text('{"notes": ["link/secret.md"]}')
+    digest = hashlib.sha256(b"secret").hexdigest()
+    (vault / ".selfgraph-export.json").write_text(json.dumps({"notes": {"link/secret.md": digest}}))
 
-    assert cli(fresh_graph("export-symlink"), ["export", "obsidian", str(vault), "--force"], capsys)["removed"] == 0
+    result = cli(fresh_graph("export-symlink"), ["export", "obsidian", str(vault), "--force"], capsys)
+    assert result == {"directory": str(vault), "notes": 0, "removed": 0, "kept": []}
     assert (outside / "secret.md").read_text() == "secret"
 
 

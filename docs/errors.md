@@ -161,6 +161,17 @@ A pre-release of 0.11.3 or later passes, and so does a version string that the
 check cannot read.
 `LadybugStore` does the same for a ladybug package older than 0.23.1.
 
+#### `unbound_variable`
+
+The query plan uses a variable that its `nodes` and `relations` do not declare.
+Declare it there, or use one of the variables the message lists.
+
+#### `unsupported_plan`
+
+A query plan reads one node, or one relation between two different nodes, and
+only the fields the message lists. Reshape the plan, or use `neighbors`,
+`find_path`, or `retrieve` for a longer path.
+
 #### `read_only_query`
 
 `run_cypher` runs a single read. Write through the typed tools instead. Do not
@@ -415,7 +426,9 @@ A write that loses its connection is retried by the SDK first, like a
 `write_conflict`, so this code mostly reaches reads and raw Cypher. On a Bolt
 server (Neo4j, Memgraph) the lost transaction was rolled back. FalkorDB and
 HydraDB auto-commit each statement, so a write cut off part-way can be partly
-applied before the retry runs it again.
+applied before the retry runs it again. On FalkorDB, SelfGraph first sends the
+cut-off statement once more and carries on from there, so a delete that already
+ran is not reported as `not_found`. It never sends raw Cypher twice.
 
 #### `invalid_stored_data`
 
@@ -524,7 +537,7 @@ name a value's type as JSON does (`string`, `number`, `boolean`, `null`, `array`
 |-----------|---------|
 | Bad `LLMConfig` value | `invalid llm config: timeout: must be > 0` |
 | First-party provider with another provider's model prefix (`provider="anthropic", model="gemini/x"`) | `provider 'anthropic' conflicts with model prefix 'gemini'`, in the library, the CLI, and `connect` |
-| Unknown provider | `unknown LLM provider 'x'`, when settings are checked, so every CLI command and MCP startup fails before any work. In Python this needs litellm installed; without it, building the client reports the missing package. |
+| Unknown provider | `unknown LLM provider 'x'` with a few supported ones, when settings are checked, so every CLI command and MCP startup fails before any work. In Python this needs litellm installed; without it, building the client reports the missing package. |
 | Prompt template `user` without `{text}`, or with a placeholder other than `{text}` and `{instructions}` | `PromptTemplateError` listing the allowed variables, when the graph or extractor is built |
 | Custom `LLMClient` reply that does not match the pass's output model ([custom clients](inserting.md#with-an-llm)) | `ExtractionError: LLM client returned an invalid result for the relations pass: relations: field required` |
 | Refused or reset LLM connection | The root cause, such as `connection refused 127.0.0.1:11434`, for every provider, even when the call timed out during a retry delay |
@@ -631,6 +644,12 @@ A required property is absent or null. Add the property to the facts.
 A property value does not match its declared type. Write the value as the
 declared type.
 
+#### `property_rule_violation`
+
+A property value breaks a rule its schema declares: `enum`, `minimum`,
+`maximum`, or `pattern`. Write a value the message allows, or ask the user to
+change the rule.
+
 #### `cardinality_violation`
 
 An entity has fewer relations of a type in this insert than the schema's
@@ -638,9 +657,13 @@ An entity has fewer relations of a type in this insert than the schema's
 
 #### `contradiction`
 
-A relation breaks `max_count` against the graph, and both relations stay
-current. Decide which fact holds; when the newer one replaces the older,
-contradiction mode `supersede` retires the older.
+A relation breaks `max_count` against the graph, or a merge left opposite
+stances on one value, and both facts stay current. Decide which fact holds; when
+the newer one replaces the older, contradiction mode `supersede` retires the
+older.
+
+`supersede` settles facts as they are written or merged. After a merge, delete
+the fact that does not hold, or unmerge and merge again under `supersede`.
 
 #### `contradiction_out_of_order`
 
@@ -890,7 +913,8 @@ is stored in the text's own wording, with the chunk that holds it and its start
 and end offsets in the text, whatever offsets were given. When the quote occurs
 more than once, the occurrence that starts nearest the given `start_offset` is
 kept; with only an `end_offset`, the one that ends nearest it; with neither, the
-first. A quote that is not found is dropped with its chunk and offsets, and the
+first. The evidence's `alignment` is `exact`, or `normalized` when case or whitespace
+differed. A quote that is not found is dropped with its chunk and offsets, and the
 warning gives the quote and the source id.
 
 ## Warnings and logging

@@ -64,6 +64,7 @@ import type {
   Page,
   PathResult,
   Provider,
+  QuoteCheck,
   Relation,
   RetrievalResult,
   SearchOptions,
@@ -77,6 +78,7 @@ import {
   DefaultResolver,
   FalkorDBStore,
   fromNeo4jOntology,
+  fromOssie,
   fromTables,
   HydraDBStore,
   ids,
@@ -94,7 +96,7 @@ import {
   toOssie,
   ValidationError,
 } from "../../src/index.js";
-import { applyChanges, hookBlock, mergeHook, mergeToml, planInstall } from "../../src/install.js";
+import { applyChanges, hookLine, mergeHook, mergeToml, planInstall } from "../../src/install.js";
 import { casefold } from "../../src/internal/casefold.js";
 import { lexicalProblem } from "../../src/internal/cypherGuard.js";
 import { loadsStored } from "../../src/internal/json.js";
@@ -133,10 +135,13 @@ import {
   httpOptions,
   httpRefusal,
   isBlockedQuery,
+  maintenanceSchedule,
+  outputSchema,
   servedTools,
   TOOLS,
   unknownTool,
 } from "../../src/mcp.js";
+import { TOOL_OPTIONS } from "../../src/mcpSpec.js";
 import {
   EntityInput,
   Extraction,
@@ -152,6 +157,7 @@ import { dumps, summary } from "../../src/output.js";
 import type { EdgeRow, EdgeWrite, GraphPrimitives, NodeRow, Props } from "../../src/protocols.js";
 import { answerKeys, tokenList, tokens } from "../../src/retrieval.js";
 import {
+  activeNamespace,
   buildLlm,
   checkSettings,
   codeRoots,
@@ -174,8 +180,16 @@ import {
   TOOL_PROFILES,
   toolsSetting,
 } from "../../src/runtime.js";
-import { asSchema, type ParsedSchema, requireSchemaNotOlder, Schema, validateAgainstSchema } from "../../src/schema.js";
+import {
+  asSchema,
+  type ParsedSchema,
+  renderSchemaCatalog,
+  requireSchemaNotOlder,
+  Schema,
+  validateAgainstSchema,
+} from "../../src/schema.js";
 import { decodeEntity } from "../../src/serde.js";
+import { type SnapshotRow, withSourceEvidence } from "../../src/snapshot.js";
 import { requireIdentifier } from "../../src/stores/cypherPrimitives.js";
 import { parseDoc } from "../../src/stores/docRows.js";
 import { scopedDatabase } from "../../src/stores/hydradb.js";
@@ -360,6 +374,50 @@ const TABLES = [
   { name: "ǆungla" },
   { name: "ß" },
 ];
+
+const RULES_SPEC = {
+  entities: [
+    {
+      name: "Item",
+      properties: [
+        { name: "status", enum: ["open", "it's done", "é"] },
+        { name: "qty", type: "integer", minimum: 1.0, maximum: 10 },
+        { name: "ratio", type: "float", minimum: -0.5, maximum: 1e-7 },
+        { name: "zero", type: "float", minimum: -0.0 },
+        { name: "sku", pattern: "[A-Z]{2,3}-\\d+" },
+      ],
+    },
+    { name: "Part", parent: "Item", properties: [{ name: "qty", type: "integer", maximum: 5 }] },
+  ],
+  relations: [{ type: "HOLDS", properties: [{ name: "since", type: "integer", minimum: 1900 }] }],
+};
+
+const RULES_CASES: Array<[string, JsonObject]> = [
+  ["Item", { status: "é", qty: 10, ratio: -0.5, zero: 0, sku: "ABC-1" }],
+  ["Item", { status: "shut", qty: 0, ratio: 0.1, zero: -1e-7, sku: "AB-1\n" }],
+  ["Item", { status: 1, qty: "3", ratio: null, sku: "" }],
+  ["Part", { status: "shut", qty: 6 }],
+  ["Part", { qty: 0 }],
+];
+
+const BAD_RULES = [
+  { enum: [] },
+  { enum: ["a"], type: "integer" },
+  { minimum: 1 },
+  { pattern: "a", type: "json" },
+  { type: "float", minimum: 2, maximum: 1.5 },
+  { type: "float", minimum: 1e300 },
+  { type: "float", maximum: -(2 ** 53) },
+  { type: "float", maximum: true },
+];
+
+const PATTERNS = (
+  " . \\d+ \\w* [^a-c]{2} [\\d.\\-]{1,}/? a{0}b{1,2} [^@]+@[^@]+\\.\\w{2,} [\\]\\^]+ [a&|]+ [\\w\\-]+ .*.*.*! 💥? [é-ü] \\{\\}" +
+  " ^a$ a|b (a) a** a+? a++ * [] [^] [a [z-a] [a--b] [a&&b] [a||b] [a~~b] [[a] a{3,1} a{,2} a{ a] \\s \\b \\1 \\- \\ [\\d-z]" +
+  ` a{12345} \\u0041 \\p{L} .{2,}\\w* ${"a".repeat(101)}`
+).split(" ");
+const PATTERN_TEXTS =
+  " a b bb bbb ab 0 ٣ 1.2-3 1/ dé 💥💥 💥 a@b.co ]^ a&| a_-1 xx! é \n \r \u2028 {} 1\n \ufeff".split(" ");
 
 const NEO4J_LOSS_SPEC = {
   name: "conformance",
@@ -866,7 +924,7 @@ function mcpToolBounds(): Record<string, Record<string, Record<string, unknown>>
 /**
  * Parse the MCP switches, tools, and start_local settings, list each profile's tools, pinned or not, and refuse remote roots.
  *
- * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; start_local_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
+ * @return ({ settings: unknown[]; tools: string[]; remote: unknown[]; profiles: unknown[]; pinned: unknown[]; profile_settings: unknown[]; namespaces: unknown[]; start_local_settings: unknown[]; refused: unknown[] }): each value's parsed setting or error, the sorted tool names, each remote root's outcome, and each hidden tool's refusal.
  */
 function mcpReadOnly(): {
   settings: unknown[];
@@ -875,6 +933,7 @@ function mcpReadOnly(): {
   profiles: unknown[];
   pinned: unknown[];
   profile_settings: unknown[];
+  namespaces: unknown[];
   start_local_settings: unknown[];
   refused: unknown[];
 } {
@@ -923,6 +982,10 @@ function mcpReadOnly(): {
       "\u0131",
       3 as unknown as string,
     ]),
+    namespaces: parsed(
+      (source) => activeNamespace(checkSettings({ ...DEFAULT_SETTINGS, namespace_from: source })),
+      [null, "", "off", "branch", "worktree", "tag"],
+    ),
     start_local_settings: parsed(startLocalSetting, [
       null,
       true,
@@ -940,6 +1003,7 @@ function mcpReadOnly(): {
       "run_cypher",
       "upsert_facts",
       "get_entity",
+      "retreive",
       "nope",
     ].flatMap((name) =>
       [false, true].flatMap((readOnly) =>
@@ -995,13 +1059,15 @@ export function neo4jExportWarnings(): string {
 }
 
 /**
- * Export a schema with aliases and OneToMany multiplicity to Ossie, and return the document and warnings.
+ * Export a schema with aliases and OneToMany multiplicity to Ossie, then import it and a foreign document.
  *
- * @return ({ doc: unknown; warnings: string }): the Ossie document and the logged warning lines joined by newlines.
+ * @return ({ doc: unknown; warnings: string; imported: unknown }): the Ossie document, the logged warning lines joined by newlines, and each imported schema.
  */
-export function ossieExport(): { doc: unknown; warnings: string } {
+export function ossieExport(): { doc: unknown; warnings: string; imported: unknown } {
   const { result, logs } = capturedLogs(() => toJsonable(toOssie(Schema.parse(OSSIE_SPEC))));
-  return { doc: result, warnings: logs };
+  const fixture = JSON.parse(readFileSync(new URL("../../../tests/fixtures/ossie.json", import.meta.url), "utf8"));
+  const imported = [result, fixture.document, fixture.joins].map((source) => fromOssie(source));
+  return { doc: result, warnings: logs, imported: toJsonable(imported) };
 }
 
 const JSON_INPUTS = ["NaN", "Infinity", "-Infinity", "1.5", "[1]", "nope"];
@@ -1254,6 +1320,38 @@ function droppedExtractedItems(): { extraction: unknown; warnings: unknown } {
 }
 
 /**
+ * Check the value rules a schema property declares.
+ *
+ * @return (Record<string, unknown>): the parsed schema, the warnings per case, the prompt, the exports with what they drop, the error per invalid rule, and what each pattern accepts.
+ */
+function propertyRules(): Record<string, unknown> {
+  const ruleWarnings = (schema: ParsedSchema, type: string, properties: JsonObject) =>
+    validateAgainstSchema(Extraction.parse({ entities: [{ type, name: "x", properties }] }), schema).map(
+      ({ code, message }) => ({ code, message }),
+    );
+  const patternOutcome = (pattern: string) => {
+    const spec = { entities: [{ name: "T", properties: [{ name: "p", pattern }] }] };
+    const error = unknownKeyError("schema", spec);
+    if (error !== "no error") return error;
+    return PATTERN_TEXTS.filter((p) => !ruleWarnings(Schema.parse(spec), "T", { p }).length);
+  };
+  const schema = parseOrThrow(Schema, RULES_SPEC, "schema");
+  const neo4j = capturedLogs(() => toNeo4jOntology(schema));
+  const ossie = capturedLogs(() => toOssie(schema));
+  return {
+    schema: toJsonable(schema),
+    warnings: RULES_CASES.map(([type, properties]) => ruleWarnings(schema, type, properties)),
+    prompt: renderSchemaCatalog(schema),
+    neo4j: [toJsonable(neo4j.result), neo4j.logs],
+    ossie: [toJsonable(ossie.result), ossie.logs],
+    errors: BAD_RULES.map((rule) =>
+      unknownKeyError("schema", { entities: [{ name: "T", properties: [{ name: "p", ...rule }] }] }),
+    ),
+    patterns: PATTERNS.map(patternOutcome),
+  };
+}
+
+/**
  * Validate each schema case and return its warnings as code and message pairs, plus unknown-key errors.
  *
  * @return ({ warnings: Array<Array<{ code: string; message: string }>>; unknown_keys: string[]; tables: unknown; tables_errors: string[]; term_forms: unknown; terms: unknown[]; shared_term_forms: unknown; shared_terms: string[][]; neo4j_dropped: string; ossie: { doc: unknown; warnings: string }; mcp_warning_hints: Record<string, Record<string, string>> }): one list per case, one message per unknown-key case, the schema drafted from tables, the errors for invalid table references, the schema term forms, the expanded tokens per question, the forms and expansion of a definition shared by two entities, the fields the Neo4j export drops, the Ossie export document and warnings, the MCP warning hints per profile, and how NaN and Infinity parse.
@@ -1265,6 +1363,7 @@ export function schemaWarnings(): {
   schema_dump_roundtrip: unknown;
   generated_properties: unknown[];
   schema_types: string[];
+  property_rules: Record<string, unknown>;
   schema_property_errors: string[];
   alias_errors: string[];
   consistency_errors: Array<{ code: string; field: string | null; message: string }>;
@@ -1303,9 +1402,12 @@ export function schemaWarnings(): {
     remote: unknown[];
     profiles: unknown[];
     profile_settings: unknown[];
+    namespaces: unknown[];
     start_local_settings: unknown[];
   };
   mcp_tool_bounds: Record<string, Record<string, Record<string, unknown>>>;
+  mcp_tool_options: Record<string, Record<string, string>>;
+  mcp_output_schemas: Record<string, Record<string, unknown>>;
   mcp_facts_schema: Record<string, unknown>;
   mcp_warning_hints: Record<string, Record<string, string>>;
   telemetry_settings: unknown[];
@@ -1315,7 +1417,7 @@ export function schemaWarnings(): {
   intervals: Array<number | string>;
   terms_subtypes: unknown[];
   neo4j_dropped: string;
-  ossie: { doc: unknown; warnings: string };
+  ossie: { doc: unknown; warnings: string; imported: unknown };
   json_constants: { flags: unknown[]; documents: unknown[] };
   lenient_event_times: Array<string | null>;
   repeated_extracted_relations: { extraction: unknown; warnings: unknown };
@@ -1540,6 +1642,7 @@ export function schemaWarnings(): {
         { relations: [{ type: "R", certified: value }] },
       ].map((spec) => unknownKeyError("schema", spec)),
     ),
+    property_rules: propertyRules(),
     schema_property_errors: [
       { entities: [{ name: "P", properties: [{ name: "age" }, { name: "age", type: "integer" }] }] },
       { relations: [{ type: "R", aliases: [" "] }] },
@@ -1587,6 +1690,8 @@ export function schemaWarnings(): {
     llm_task_settings: llmTaskSettings(),
     mcp_read_only: mcpReadOnly(),
     mcp_tool_bounds: mcpToolBounds(),
+    mcp_tool_options: TOOL_OPTIONS,
+    mcp_output_schemas: Object.fromEntries(TOOLS.map((t) => [t.name, outputSchema(t.name)])),
     mcp_facts_schema: FACTS_SCHEMA,
     mcp_warning_hints: Object.fromEntries(TOOL_PROFILES.map((profile) => [profile, mcpWarningHints(profile)])),
     telemetry_settings: telemetrySettings(),
@@ -1875,7 +1980,7 @@ const CODE_LANGUAGE_NAMES = [
   "s.css",
 ];
 
-const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's", level: "" };
+const HOOK_SETTINGS = { store: "kuzu", uri: "code db.kuzu", namespace: "it's\ntwo", level: "" };
 const HOOK_TEXTS = [
   null,
   "",
@@ -1886,31 +1991,41 @@ const HOOK_TEXTS = [
 ];
 
 /**
- * Render code hook blocks and merge them into and out of hook scripts.
+ * Render code hook lines and merge them into and out of hook scripts.
  *
- * @return ({ blocks: string[]; merged: Array<Array<string | null>> }): the blocks per argument set, and each script merged with a block, a new block, and none.
+ * @return ({ lines: string[]; merged: Array<Array<string | null>> }): the lines per argument set, and each script merged with a line, a new line, another working tree's line, and none.
  */
 export function codeHooks(): {
-  blocks: string[];
+  lines: string[];
   merged: Array<Array<string | null>>;
   skill: Record<string, string> | undefined;
   install: unknown;
 } {
-  const blocks = [
-    hookBlock(["selfgraph"], {}, [], ""),
-    hookBlock(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
-    hookBlock(["/opt/my python/bin/python", "-m", "selfgraph"], { namespace: "x" }, ["."], "it's"),
-    hookBlock(["selfgraph"], {}, ["src", "a b"], "app", true),
+  const lines = [
+    hookLine(["selfgraph"], {}, [], "/a b", ""),
+    hookLine(
+      ["npx", "--no", "@hydradb/selfgraph"],
+      HOOK_SETTINGS,
+      ["src", "a b", "-x", "caf\u00e9"],
+      "/a b",
+      "app/sub",
+    ),
+    hookLine(["/opt/my python/bin/python", "-m", "selfgraph"], { namespace: "x" }, ["."], "/a", "it's"),
+    hookLine(["selfgraph"], {}, ["src", "a b"], "/it's", "app", true),
   ];
   const merged = HOOK_TEXTS.map((text) => {
-    const first = mergeHook(text, blocks[0]!, "hook");
-    const second = mergeHook(first, blocks[1]!, "hook");
+    const first = mergeHook(text, lines[0]!, "/a b", "hook");
+    const second = mergeHook(first, lines[1]!, "/a b", "hook");
+    const both = mergeHook(second, lines[2]!, "/a", "hook");
     return [
       first,
       second,
-      mergeHook(second, blocks[1]!, "hook"),
-      mergeHook(second, null, "hook"),
-      mergeHook(text, null, "hook"),
+      both,
+      mergeHook(second, lines[1]!, "/a b", "hook"),
+      mergeHook(both, lines[0]!, "/a b", "hook"),
+      mergeHook(both, null, "/a b", "hook"),
+      mergeHook(second, null, "/a b", "hook"),
+      mergeHook(text, null, "/a b", "hook"),
     ];
   });
   const temp = mkdtempSync(join(tmpdir(), "sg-conf-install-"));
@@ -2055,7 +2170,7 @@ export function codeHooks(): {
       [".claude.json", ".codex/config.toml"].map((rel) => [rel, statSync(join(home, rel)).mode & 0o777]),
     );
     return {
-      blocks,
+      lines,
       merged,
       skill,
       install: {
@@ -4022,6 +4137,63 @@ async function unmergedByHand(graph: SelfGraph): Promise<unknown> {
 }
 
 /**
+ * Merge under supersede where the absorbed entity's relation at a max_count moves, is dropped, or joins another.
+ *
+ * @param graph (SelfGraph): the graph whose store holds the isolated cases.
+ * @return (Promise<unknown[]>): per case, the current relations and warnings after the merge, and the relations after unmerge.
+ */
+async function mergeCounts(graph: SelfGraph): Promise<unknown[]> {
+  const out: unknown[] = [];
+  const cases: Array<[string, string, Array<[string, string, number]>]> = [
+    [
+      "moved",
+      "to",
+      [
+        ["bob", "carl", 2020],
+        ["annie", "carl", 2022],
+      ],
+    ],
+    [
+      "loop",
+      "from",
+      [
+        ["ann", "bob", 2020],
+        ["annie", "carl", 2021],
+        ["ann", "annie", 2022],
+      ],
+    ],
+    [
+      "joined",
+      "to",
+      [
+        ["bob", "carl", 2015],
+        ["ann", "carl", 2017],
+        ["annie", "carl", 2019],
+      ],
+    ],
+  ];
+  for (const [label, side, stated] of cases) {
+    const g = new SelfGraph(graph.store, {
+      namespace: `${graph.namespace}_merge_counts_${label}`,
+      schema: { relations: [{ type: "KNOWS", [side]: { types: ["Person"], max_count: 2 } }] },
+      contradiction: "supersede",
+    });
+    const current = async () =>
+      (await g.relations.list()).items
+        .map((r) => [r.from_entity, r.to_entity])
+        .sort((a, b) => comparePy(a.join(" "), b.join(" ")));
+    for (const name of ["Ann", "Annie", "Bob", "Carl"]) await g.entities.create(name, "Person");
+    for (const [from, to, year] of stated)
+      await g.relations.create(`person:${from}`, "KNOWS", `person:${to}`, { event_time: `${year}-01-01` });
+    const merged = await g.entities.merge("person:ann", "person:annie");
+    const after = await current();
+    await g.entities.unmerge(merged.merges[0]!.id);
+    out.push([after, merged.warnings.map((w) => [w.code, w.message]), await current()]);
+  }
+  return out;
+}
+
+/**
  * Read back a merge whose rewrite carries evidence and list the keys in the order each SDK prints them.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4075,7 +4247,7 @@ export function kuzuVersions(): Array<string | unknown[]> {
  * @return (Promise<object>): the code and message of each failed open, with the temporary directory masked.
  */
 export async function kuzuOpenErrors(): Promise<object> {
-  const root = mkdtempSync(join(tmpdir(), "sg-conf-open-"));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "sg-conf-open-")));
   const opened = async (path: string, options: { read_only?: boolean } = {}): Promise<object | string> => {
     try {
       await new SelfGraph(new KuzuStore(path, options)).initialize();
@@ -4233,6 +4405,50 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
 }
 
 /**
+ * Check the quotes of one source against changed texts, as the Python side does.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object>): each check as JSON, and the errors.
+ */
+async function sourcesCheckQuotes(graph: SelfGraph): Promise<object> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_quotes` });
+  const people = [
+    { type: "Person", name: "Ann" },
+    { type: "Company", name: "Acme" },
+  ];
+  const quotes = ["\u{1f600} Ann", "Stra\u00dfe 5", "met  Acme", "left Acme", "sued Acme"];
+  const relations = quotes.map((quote, i) => ({
+    from_entity: "person:ann",
+    type: `R${i}`,
+    to_entity: "company:acme",
+    evidence: [{ source_id: "memo", quote }],
+  }));
+  const text = "\u{1f600} Ann of Stra\u00dfe 5 met Acme, left Acme, then sued Acme";
+  await g.insert.text(text, { source_id: "memo", facts: { entities: people, relations } });
+  const byHand = [
+    { source_id: "call", quote: "Ann", start_offset: 4 },
+    { source_id: "call", quote: " Acme" },
+  ];
+  await g.insert.facts({ entities: people, relations: [{ ...relations[0]!, type: "CALLED", evidence: byHand }] });
+  const checks: QuoteCheck[] = [];
+  for (const t of [text, "\u{1f600}\u{1f600} Ann, STRASSE 5\r\nmet Acme met Acme", ""]) {
+    checks.push(await g.sources.checkQuotes("memo", t));
+  }
+  for (const t of ["Hey Ann at Acme", "Ann", "Acme, Acme"]) checks.push(await g.sources.checkQuotes("call", t));
+  const errors: string[][] = [];
+  for (const [sourceId, value] of [
+    ["nope", "x"],
+    ["memo", null],
+    [" ", "x"],
+  ] as const) {
+    await g.sources.checkQuotes(sourceId, value as string).catch((exc: SelfGraphError) => {
+      errors.push([exc.code, exc.message.replace(g.namespace, "NS")]);
+    });
+  }
+  return { checks, errors };
+}
+
+/**
  * Erase one of two sources after a dry run, as the Python side does.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -4359,8 +4575,16 @@ function mcpInsertReply(): unknown[] {
   ];
   const diff = { kept: Array.from({ length: 60 }, (_, i) => `r${i}`), added: ["r60"], retired: [] };
   const codes = Array.from({ length: 53 }, (_, i) => ({ code: `c${i}`, message: "" }));
-  const small = { entities: ids.slice(0, 2), relations: [], preferences: [], decisions: [], warnings: [], merges: [] };
-  const long = { ...small, entities: ids, relations: ids.slice(0, 3), warnings };
+  const small = {
+    entities: ids.slice(0, 2),
+    relations: [],
+    preferences: [],
+    decisions: [],
+    warnings: [],
+    merges: [],
+    held: [],
+  };
+  const long = { ...small, entities: ids, relations: ids.slice(0, 3), warnings, held: Array(55).fill({ quote: null }) };
   const cases: Array<[Record<string, unknown>, boolean]> = [
     [{ ...small, source_diff: null }, false],
     [{ ...long, source_diff: diff }, false],
@@ -5010,9 +5234,43 @@ async function quotesLocated(graph: SelfGraph): Promise<Record<string, unknown>>
     const [ev] = (await g.relations.evidence(result.relations[0]!.id)).items;
     out[name] = {
       warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),
-      evidence: [ev!.quote, ev!.chunk_id, ev!.start_offset, ev!.end_offset],
+      evidence: [ev!.quote, ev!.chunk_id, ev!.start_offset, ev!.end_offset, ev!.alignment],
     };
   }
+  const rel = { from_entity: "Ann", type: "WORKS_AT", to_entity: "Acme" };
+  const quotes = ["Ann works at Acme", "ann WORKS at acme", "Ann owns Acme", " An ", "", null, "Ann \ud800 Acme"];
+  const replies: Record<string, unknown[]> = {
+    relations: quotes.map((quote, i) => ({ ...rel, type: `R${i}`, quote })),
+    preferences: [{ subject_entity: "Ann", key: "k", value_entity: "tea", strength: "0.5" }],
+    decisions: [
+      { title: "Go", steps: [rel], quote: "Ann works at Acme" },
+      { title: "Stop", steps: [rel] },
+    ],
+  };
+  const prompts: string[] = [];
+  const g = new SelfGraph(graph.store, {
+    namespace: `${graph.namespace}_quotes_extracted`,
+    llm: {
+      async generate({ user, output }) {
+        prompts.push(user);
+        const names = Object.keys((output as unknown as z.ZodObject).shape);
+        return output.parse(Object.fromEntries(names.map((name) => [name, replies[name] ?? []])));
+      },
+    },
+    llm_tasks: { relations: { quotes: true }, preferences: { quotes: true }, decisions: { quotes: true } },
+  });
+  const result = await g.insert.text("\u{1F680} Ann works at Acme.", { source_id: "extracted" });
+  const evidence: Record<string, unknown> = {};
+  for (const { id, type } of result.relations) {
+    const { items } = await g.relations.evidence(id);
+    evidence[type] = items.map((ev) => [ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset, ev.alignment]);
+  }
+  out.extracted = {
+    prompts: prompts.sort(comparePy),
+    held: result.held,
+    evidence,
+    warnings: result.warnings.map((w) => w.code),
+  };
   return out;
 }
 
@@ -5320,8 +5578,10 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.failed_entities_retry = await failedEntitiesRetry(graph);
   out.line_ending_sync = await lineEndingSync(graph);
   out.sources_retire = await sourcesRetire(graph);
+  out.sources_check_quotes = await sourcesCheckQuotes(graph);
   out.sources_erase = await sourcesErase(graph);
   out.unmerged_by_hand = await unmergedByHand(graph);
+  out.merge_counts = await mergeCounts(graph);
   out.merge_key_order = await mergeKeyOrder(graph);
   const externalIdErrors: unknown[] = [];
   for (const bad of [{ crm: "" }, { crm: " \t" }]) {
@@ -5633,6 +5893,23 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     ]);
   }
   out.unmerge_supersede = unmergedVersions;
+  const joined = new SelfGraph(graph.store, { namespace: `${graph.namespace}_merge_conflicts`, schema: USES_SPEC });
+  const pair = ["Robert", "Rob"].map((name) => ({ type: "Person", name }));
+  await joined.insert.facts({
+    entities: [...pair, ...["a", "b", "c"].map((name) => ({ type: "Tool", name }))],
+    relations: [
+      { from_entity: "person:robert", type: "USES", to_entity: "tool:a" },
+      { from_entity: "person:rob", type: "USES", to_entity: "tool:b" },
+      { from_entity: "person:rob", type: "USES", to_entity: "tool:c" },
+    ],
+    preferences: [
+      { subject_entity: "person:robert", key: "editor", value_entity: "tool:a" },
+      { subject_entity: "person:rob", key: "editor", value_entity: "tool:a", stance: "disinterest" },
+      { subject_entity: "person:rob", key: "editor", value_entity: "tool:b" },
+    ],
+  });
+  const left = await joined.entities.merge("person:robert", "person:rob");
+  out.merge_conflicts = left.warnings.map((w) => [w.code, w.message]);
   const keeps = new SelfGraph(graph.store, {
     namespace: `${graph.namespace}_merge_retired`,
     resolver: "exact",
@@ -5954,14 +6231,17 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
     { source_id: "follow-up" },
   );
   out.retrieval_overflow = await overflow(graph);
+  out.answer_gaps = await answerGaps(graph);
   out.retrieval_ppr_ties = await pprTies(graph);
   out.retrieval_seed_rank = await seedRank(graph);
   out.navigation = await navigation(graph);
+  out.query_plans = await queryPlans(graph);
   out.code_impact = await codeImpact(graph);
   out.code_change_impact = await codeChangeImpact(graph);
   out.code_at_commit = await codeAtCommit(graph);
   out.code_commits = await codeCommits(graph);
   out.diagrams = await diagrams(graph);
+  out.refused_inputs = await refusedInputs(graph);
   out.retrieval_entity_ids = await retrievalEntityIds(graph);
   out.citations = await citations(graph);
   out.unmerged_preference = await unmergedPreference(graph);
@@ -6037,6 +6317,7 @@ export async function write(graph: SelfGraph): Promise<Record<string, unknown>> 
   out.vault_names = await vaultNames(graph);
   out.export_facts = await exportRoundTrip(graph);
   out.snapshot = await snapshotCase(graph);
+  out.source_evidence = sourceEvidenceCase();
   out.suggest_schema = await suggestedSchemas(graph);
   try {
     await graph.insert.facts(
@@ -6690,6 +6971,33 @@ async function overflow(graph: SelfGraph): Promise<{ tight: string; full: string
 }
 
 /**
+ * Check questions over stored values, shared names, and terms the graph lacks.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<object[]>): the reports.
+ */
+async function answerGaps(graph: SelfGraph): Promise<object[]> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_gaps` });
+  const properties = {
+    desk: "Café north wing",
+    bio: `${"🚀".repeat(300)} pilot`,
+    motto: 'won\'t stop: 3.5% "analyses"',
+  };
+  await g.entities.create("Ann Lee", "Person", { properties });
+  await g.entities.create("Ann Wu", "Person", { properties: { desk: "south wing", floor: 3 } });
+  const reports: object[] = [];
+  for (const q of [
+    "Which Ann has the cafe desk?",
+    "Which pilot sits in the south?",
+    "who is the",
+    "Is the analysis 3.5%?",
+  ])
+    reports.push(await g.checkAnswerable(q));
+  reports.push(await g.checkAnswerable("x", { terms: ["ann", "3", "churn", "wing"] }));
+  return reports;
+}
+
+/**
  * Rank a seed with two mirrored halves by PageRank, where four entities share each level of mass.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -6826,9 +7134,23 @@ async function rerankTiers(graph: SelfGraph): Promise<unknown> {
   out.custom = (await custom.retrieve("Ann Paris")).context;
   const cited = await g.retrieve("Ann Paris", { rerank: "lexical", numbered: 3 });
   out.numbered = { context: cited.context, evidence: cited.evidence };
+  const diverse: Record<string, string> = {};
+  for (const tier of ["off", "lexical", "embeddings"] as const) {
+    for (const [weight, b] of [
+      [0.3, 3000],
+      [0.7, 3000],
+      [1, 40],
+    ] as const) {
+      const found = await g.retrieve("Ann Paris", { rerank: tier, diversity: weight, budget_tokens: b });
+      diverse[`${tier} ${weight}`] = found.context;
+    }
+  }
+  out.diverse = diverse;
   out.errors = [
     await errorOf(() => custom.retrieve("Ann", { rerank: "embeddings" })),
     await errorOf(() => custom.retrieve("Ann", { rerank: "best" as "off" })),
+    await errorOf(() => custom.retrieve("Ann", { diversity: 1.5 })),
+    await errorOf(() => custom.retrieve("Ann", { diversity: "high" as unknown as number })),
   ];
   return out;
 }
@@ -7130,6 +7452,30 @@ async function retrievalEntityIds(graph: SelfGraph): Promise<unknown> {
 }
 
 /**
+ * Run the query plans of tests/fixtures/query-plans.json.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown[]>): each plan's columns, rows, and query, or its error.
+ */
+async function queryPlans(graph: SelfGraph): Promise<unknown[]> {
+  const path = new URL("../../../tests/fixtures/query-plans.json", import.meta.url);
+  const cases = JSON.parse(readFileSync(path, "utf8"));
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_plan`, schema: cases.schema });
+  await g.insert.facts(cases.facts);
+  const out: unknown[] = [];
+  for (const [plan] of cases.plans) {
+    try {
+      const result = await g.query(plan);
+      out.push([result.columns, result.rows, result.query]);
+    } catch (exc) {
+      if (!(exc instanceof ValidationError)) throw exc;
+      out.push([exc.code, exc.field ?? null, exc.message]);
+    }
+  }
+  return out;
+}
+
+/**
  * Walk neighbors and shortest paths with ties, a direction, a type filter, a limit, as_of, and a deleted entity.
  *
  * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
@@ -7210,6 +7556,8 @@ const CHANGE_DECLS: Array<[string, string, number, number, string[]]> = [
   ["s.py", "helper.inner", 9, 10, ["total"]],
   ["s.py", "gone", 14, 16, []],
   ["a.py", "report", 4, 5, ["avg"]],
+  ["tests/a.py", "check", 1, 2, ["avg"]],
+  ["tests/a.py", "direct", 4, 5, ["total"]],
 ];
 const CHANGE_DIFF =
   "diff --git a/s.py b/s.py\n--- a/s.py\n+++ b/s.py\n@@ -1,3 +1,3 @@\n def total(xs):\n-    return sum(xs)\n" +
@@ -7224,7 +7572,7 @@ const CHANGE_DIFF =
  */
 async function codeChangeImpact(graph: SelfGraph): Promise<unknown> {
   const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_change` });
-  for (const path of ["s.py", "a.py"]) {
+  for (const path of ["s.py", "a.py", "tests/a.py"]) {
     const entities: Array<{ id: string; type: string; name: string; properties: Record<string, unknown> }> = [
       { id: `file:${path}`, type: "File", name: path, properties: { path } },
     ];
@@ -7254,9 +7602,11 @@ async function codeChangeImpact(graph: SelfGraph): Promise<unknown> {
     quoted: await g.code.changeImpact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
     diff: await g.code.changeImpact(CHANGE_DIFF),
     ranges: await g.code.changeImpact(ranges, { direction: "out", max_depth: 1, limit: 1 }),
+    tests: await g.code.changeImpact(CHANGE_DIFF, { tests: true, limit: 1 }),
     renamed: await g.code.changeImpact("diff --git a/s.py b/a.py\nrename from s.py\nrename to a.py\n"),
     errors: [
       await errorOf(() => g.code.changeImpact(3 as never)),
+      await errorOf(() => g.code.changeImpact(CHANGE_DIFF, { tests: 1 as never })),
       await errorOf(() => g.code.changeImpact({ "a.py": "1-2" } as never)),
       await errorOf(() => g.code.changeImpact({ "a.py": [[2, 1]] })),
       await errorOf(() => g.code.changeImpact(CHANGE_DIFF, { limit: 0 })),
@@ -7412,8 +7762,12 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
       { type: "Class", name: "Service", properties: java },
       { type: "Method", name: "Service.Service", properties: java },
       { type: "Method", name: "Service.run", properties: java },
+      { type: "Class", name: "Sub", properties: java },
+      { type: "Function", name: "m" },
     ],
     relations: [
+      { id: "relation:ss", from_entity: "class:sub", type: "EXTENDS", to_entity: "class:service" },
+      { id: "relation:ms", from_entity: "function:m", type: "CONSTRUCTS", to_entity: "class:sub" },
       { id: "relation:hs", from_entity: "function:h", type: "CONSTRUCTS", to_entity: "class:service" },
       { id: "relation:sc", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-service" },
       { id: "relation:sr", from_entity: "class:service", type: "CONTAINS", to_entity: "method:service-run" },
@@ -7434,6 +7788,7 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
       walk(await g.code.impact("function:a", { direction: "out", as_of: "2025-01-01" })),
       walk(await g.code.impact("function:h", { direction: "out" })),
       walk(await g.code.impact("function:k")),
+      walk(await g.code.impact("function:m", { direction: "out" })),
       walk(await g.code.impact("method:service-service", { types: ["CALLS"] })),
     ],
     full: await g.code.impact("Function:E", { max_depth: 1 }),
@@ -7446,6 +7801,36 @@ async function codeImpact(graph: SelfGraph): Promise<unknown> {
       await errorOf(() => g.code.impact("nocolon")),
     ],
   });
+}
+
+/**
+ * Refuse a wrong certification end, diagram value, and prune schedule, and name what a preference is about.
+ *
+ * @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+ * @return (Promise<unknown[]>): the errors, then the context.
+ */
+async function refusedInputs(graph: SelfGraph): Promise<unknown[]> {
+  const g = new SelfGraph(graph.store, { namespace: `${graph.namespace}_refused` });
+  const out: unknown[] = [];
+  for (const until of ["2999-01-01", "2023-01-01"]) {
+    const certifications = [{ by: "ann", at: "2024-01-01T00:00:00Z", until }];
+    const relations = [{ from_entity: "t:a", type: "R", to_entity: "t:b", certifications }];
+    out.push(await errorOf(() => g.insert.facts({ relations })));
+  }
+  out.push(await errorOf(async () => neighborsMermaid([] as never)));
+  for (const maintenancePrune of [
+    '{"min_relevance": 5}',
+    '{"older_than": "2s"}',
+    '{"orphaned": true, "max_delete": -1}',
+  ]) {
+    const options = { maintenanceEvery: "1h", maintenancePrune };
+    out.push(await errorOf(async () => maintenanceSchedule({ ...DEFAULT_SETTINGS }, options)));
+  }
+  const token = `t${String.fromCodePoint(0xf6)}`;
+  out.push(await errorOf(async () => httpOptions({ host: "127.0.0.1", port: 8765, token })));
+  for (const name of ["Ana", "Bun", "Atlas"]) await g.entities.create(name, "T");
+  await g.preferences.create("t:ana", "tool", "t:bun", { about_entity: "t:atlas" });
+  return [...out, (await g.retrieve("Ana")).context];
 }
 
 /**
@@ -7745,6 +8130,8 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
     ["Jonathan Smithers", "Person", []],
     ["Project 12", "Project", []],
     ["Acme Inc", "Company", []],
+    ["Zeta\u200bCorp", "Company", ["Ze\u3164ta"]],
+    ["Austria", "Place", []],
     ["Gone", "Thing", ["Ann"]],
   ];
   for (const [name, type, aliases] of entities) await g.entities.create(name, type, { aliases });
@@ -7768,6 +8155,8 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       found(await g.entities.find("Jonathon Smithers")),
       found(await g.entities.find("Jonathon Smithers", { fuzzy: true })),
       found(await g.entities.find("Project 13", { fuzzy: true })),
+      found(await g.entities.find("Australia", { fuzzy: true })),
+      found(await g.entities.find("Austrai", { fuzzy: true })),
       found(await g.entities.find("ann", { fuzzy: true, type: "Company" })),
       found(await g.entities.find(null, { external_id: { crm: "42" } })),
       found(await g.entities.find(null, { external_id: { crm: "42" }, type: "person", limit: 1 })),
@@ -7775,6 +8164,7 @@ async function entityLookup(graph: SelfGraph): Promise<unknown> {
       found(await g.entities.find(null, { external_id: { github: "ann" } })),
     ],
     full: await g.entities.find("Ann Lee"),
+    cleaned: (await g.entities.list({ name: "ZetaCorp" })).items,
     errors: [
       await errorOf(() => g.entities.find(" ")),
       await errorOf(() => g.entities.find("ann", { limit: 0 })),
@@ -7803,6 +8193,64 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   return { first, second: await back.exportFacts() };
+}
+
+/**
+ * Add the evidence of 0.3.0 rows: an edited source, a value another source names, and a stamp two versions share.
+ *
+ * @return (SnapshotRow[]): the rows after the given ones.
+ */
+function sourceEvidenceCase(): SnapshotRow[] {
+  const rows: SnapshotRow[] = [{ kind: "snapshot", version: 1, namespace: "default" }];
+  const node = (label: string, props: Record<string, unknown>) => rows.push({ kind: "node", label, props });
+  for (const [id, source_id, created_at, replaced_by] of [
+    ["sv:1", "a", "t1", "sv:2"],
+    ["sv:2", "a", "t2", null],
+    ["sv:3", "b", "t3", null],
+    ["sv:4", "c", "t4", null],
+    ["sv:5", "d", "t4", null],
+  ]) {
+    node("SourceVersion", { id, source_id, created_at, replaced_by });
+  }
+  for (const [target_id, version] of [
+    ["person:ann", 1],
+    ["tool:vim", 1],
+    ["person:ann", 2],
+    ["tool:vim", 2],
+    ["person:bob", 3],
+    ["tool:nano", 2],
+    ["tool:nano", 3],
+    ["person:ann", 3],
+  ]) {
+    node("Evidence", { id: `evidence:${target_id}${version}`, target_id, source_version: `sv:${version}` });
+  }
+  for (const [id, actor_entity, created_at] of [
+    ["decision:1", "person:ann", "t1"],
+    ["decision:2", null, "t1"],
+    ["decision:3", null, "t4"],
+  ]) {
+    node("DecisionTrace", { id, actor_entity, outcome_entity: null, created_at });
+  }
+  const bare = { actor_entity: null, outcome_entity: null };
+  node("DecisionTrace", { ...bare, id: "decision:4", created_at: "t1", updated_at: "t3" });
+  node("DecisionTrace", { ...bare, id: "decision:5", actor_entity: "person:ann", created_at: "t3" });
+  for (const [id, value, created_at] of [
+    ["vim", "vim", "t1"],
+    ["nano", "nano", "t1"],
+    ["hand", "vim", "t9"],
+  ]) {
+    rows.push({
+      kind: "edge",
+      type: "PREFERS",
+      from_label: "Profile",
+      from_id: "profile:person:ann",
+      to_label: "Entity",
+      to_id: `tool:${value}`,
+      props: { id: `preference:${id}`, subject_entity: "person:ann", created_at },
+    });
+  }
+  const nodes = rows.filter((row) => row.kind === "node").length;
+  return withSourceEvidence([...rows, { kind: "end", nodes, edges: 3 }]).slice(rows.length);
 }
 
 /**
@@ -7867,12 +8315,15 @@ async function suggestedSchemas(graph: SelfGraph): Promise<Record<string, unknow
     plain: await g.suggestSchema(),
     min_count: await g.suggestSchema({ min_count: 2 }),
     extend: await extended.suggestSchema({ extend: true }),
+    counts: await g.suggestSchema({ counts: true }),
+    extend_counts: await extended.suggestSchema({ extend: true, counts: true }),
     neo4j: toNeo4jOntology(await extended.suggestSchema()),
     errors: [
       await errorOf(() => g.suggestSchema({ extend: true })),
       await errorOf(() => g.suggestSchema({ min_count: 0 })),
       await errorOf(() => g.suggestSchema({ min_count: "2" as never })),
       await errorOf(() => g.suggestSchema({ extend: "yes" as never })),
+      await errorOf(() => g.suggestSchema({ counts: "yes" as never })),
     ],
   };
 }
@@ -8904,6 +9355,16 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     await fixing.sources.retire(source, { at: "2024-01-01" });
   }
   const retired = await fixing.relations.list({ type: "CONSULTS", as_of: "2030-01-01", include_invalidated: true });
+  await fixing.insert.facts(
+    {
+      relations: [
+        { from_entity: "person:ann", type: "CONTRACTS", to_entity: "company:acme", event_time: "2090-01-01" },
+      ],
+    },
+    { source_id: "retirement:future" },
+  );
+  await fixing.sources.retire("retirement:future", { at: "2024-01-01" });
+  const future = await fixing.relations.list({ type: "CONTRACTS", as_of: "2030-01-01", include_invalidated: true });
   return {
     warnings,
     versions,
@@ -8935,6 +9396,12 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     retired_on_future_revision: retired.items.map((r) => [
       r.revision,
       r.properties,
+      jsonIso(r.invalidated_at!),
+      r.is_current,
+    ]),
+    retired_before_start: future.items.map((r) => [
+      r.revision,
+      jsonIso(r.event_time!),
       jsonIso(r.invalidated_at!),
       r.is_current,
     ]),
@@ -9032,6 +9499,7 @@ export async function determinism(): Promise<object> {
   const pref = await graph.preferences.create("person:ada", "choice", "machine:engine", { strength: 0.5 });
   const verbDecision = await graph.decisions.create("Pick", { summary: "kept" });
   const kept = [
+    (await graph.preferences.update(pref.id, { strength: 0.5000000000000001 })).revision,
     (await graph.preferences.update(pref.id, { strength: null, properties: { x: 1 } })).strength,
     (await graph.relations.update(relation.id, { event_time: null, set_properties: { x: 1 } })).properties.x,
     (await graph.decisions.update(verbDecision.id, { summary: null, title: "Picked" })).summary,

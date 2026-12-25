@@ -31,12 +31,14 @@ import {
   type MatchNodesOptions,
   type NodeRow,
   type Props,
+  type StorePlan,
   type UpsertNodeOptions,
 } from "../protocols.js";
 import { lookupKeys } from "../resolution.js";
 import { decodeEntity } from "../serde.js";
-import { hasSurrogate, requireArgStr } from "../validate.js";
+import { checkOptions, hasSurrogate, requireArgStr } from "../validate.js";
 import {
+  BOLT_KEYS,
   type BoltStoreOptions,
   boltFailure,
   confirmLost,
@@ -60,6 +62,7 @@ import {
   within,
 } from "./cypherPrimitives.js";
 import { docs, edgeRow, firstDoc, mergedCurrentEdge } from "./docRows.js";
+import { type PlanOps, renderPlan } from "./plans.js";
 
 const EDGE = "RELATES";
 const KEY = "_SgEntityKey";
@@ -282,6 +285,11 @@ const docOf = (value: unknown): string => pyJsonDumps(value, { default: pyStr })
  */
 const same = (alias: string, key: string, param: string): string =>
   `NOT ${alias}.\`${requireIdentifier(key)}\` <> $${param}`;
+
+const PLAN_OPS: PlanOps = { in: (column, param) => `NOT (NOT ${column} IN ${param})` };
+
+const planColumn = (alias: string, field: string): string =>
+  `${alias}.\`${field === "id" ? "sid" : alias === "r" && field === "type" ? "etype" : field}\``;
 
 /**
  * Pick the edge column an unanchored match seeds its source vertices on.
@@ -760,6 +768,7 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
   constructor(uri: string, options: HydraDBStoreOptions = {}) {
     super();
     requireArgStr(new.target.name, "uri", uri);
+    checkOptions(new.target.name, options, ["tenant", "sub_tenant", "read_timeout", ...BOLT_KEYS]);
     const { auth, database, tenant, sub_tenant, read_timeout = READ_TIMEOUT, ...config } = options;
     this.readTimeout = checkReadTimeout(read_timeout);
     this.database = tenantDatabase(database, tenant, sub_tenant) || "default";
@@ -1555,16 +1564,17 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       match = `MATCH (${keyed("n", label, equals, params)})`;
       where = [same("n", "ns", "ns")];
     }
-    let split: string | null = null;
-    anyOfEntries.forEach(([key, values], i) => {
-      if (key === "id") return;
-      const unique = uniqueValues(values as Iterable<unknown>);
-      const pred = `n.\`${requireIdentifier(key)}\` IN $in${i}`;
-      const seeks = propInCost(unique) <= PROP_IN_KEYS;
-      where.push(seeks ? pred : `NOT (NOT ${pred})`);
-      params[`in${i}`] = unique;
-      if (seeks && split === null) split = `in${i}`;
-    });
+    const lists = anyOfEntries
+      .map(([key, values], i) => ({ name: `in${i}`, key, unique: uniqueValues(values as Iterable<unknown>) }))
+      .filter(({ key }) => key !== "id");
+    let seeks = lists.filter(({ unique }) => propInCost(unique) <= PROP_IN_KEYS);
+    if (!seeks.length && ids == null) seeks = lists.slice(0, 1);
+    for (const list of lists) {
+      const pred = `n.\`${requireIdentifier(list.key)}\` IN $${list.name}`;
+      where.push(seeks.includes(list) ? pred : `NOT (NOT ${pred})`);
+      params[list.name] = list.unique;
+    }
+    const split = seeks[0]?.name ?? null;
     whereAfter("n.sid", id_gt, where, params);
     const query =
       `${match} WHERE ${where.join(" AND ")} ` +
@@ -2146,6 +2156,15 @@ export class HydraDBStore extends AutoCommitStore implements GraphStore {
       params,
     );
     return res.rows.map(edgeRow);
+  }
+
+  async readPlan(ns: string, plan: StorePlan): Promise<[string, Props, CypherRow[]]> {
+    const head = plan.relation ? `(a:${L_ENTITY} {ns: $ns})-[r:${EDGE}]->(b:${L_ENTITY})` : `(a:${L_ENTITY})`;
+    const scope = plan.relation ? `${same("r", "ns", "ns")} AND NOT r.is_current <> true` : same("a", "ns", "ns");
+    const [where, items, tail, found] = renderPlan(plan, scope, planColumn, PLAN_OPS);
+    const query = `MATCH ${head} WHERE ${where} RETURN ${items} ${tail}`;
+    const params = { ns, ...found };
+    return [query, params, (await this._run(query, params)).rows];
   }
 
   async childNodes(

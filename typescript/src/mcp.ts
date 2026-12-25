@@ -20,6 +20,7 @@ import { loadOptional } from "./internal/optional.js";
 import { cpLen, PY_WORD_CLASS, PY_WS_CLASS, pyRepr, pyStrip } from "./internal/py.js";
 import { setEntrypoint, telemetryOwners } from "./internal/telemetry.js";
 import { summarizeError } from "./llm/index.js";
+import { RESULT_MODELS, TOOL_OPTIONS, TOOL_OUTPUTS } from "./mcpSpec.js";
 import {
   type ContextEvidence,
   DEFAULT_STANCE,
@@ -37,7 +38,7 @@ import { DECISION_CLEARABLE, PREFERENCE_CLEARABLE, requireChanges, similarNamesp
 import { toJsonable } from "./output.js";
 import { RESOLVER_MODES } from "./resolution.js";
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from "./resources/common.js";
-import { PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
+import { checkPrune, PRUNE_KEYS, type PruneOptions } from "./resources/maintenance.js";
 import {
   DIRECTIONS,
   IMPACT_DEFAULTS,
@@ -85,7 +86,16 @@ import {
 } from "./schema.js";
 import { fromTables } from "./tables.js";
 import { RERANK_TIERS, SEED_TIERS } from "./tiers.js";
-import { checkOptions, hasControl, parseInterval, parseTime, rejectProtoKeys, requireNamespace } from "./validate.js";
+import {
+  checkOptions,
+  didYouMean,
+  hasControl,
+  parseInterval,
+  parseTime,
+  rejectProtoKeys,
+  requireNamespace,
+  suggestKey,
+} from "./validate.js";
 
 const WB_START = `(?<![${PY_WORD_CLASS}])`;
 const WB_END = `(?![${PY_WORD_CLASS}])`;
@@ -271,7 +281,7 @@ const SCHEMA_ARGS =
   " supersede or llm above the server's, and schema cannot set a max_count while the mode in effect retires relations.";
 const INSERT_REPLY =
   " The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50" +
-  " warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
+  " held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every" +
   " list in counts, and sets truncated when a list was cut; full_result returns every full record.";
 /**
  * Refuse write arguments that would loosen the server's policy under its tool profile.
@@ -369,15 +379,16 @@ function cutDiff(diff: Record<string, string[]>): Record<string, number> {
  * @param data (Record<string, unknown>): the insert result as JSON.
  * @param fullResult (boolean): return the result as is.
  * @return (Record<string, unknown>): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
- *   warnings (one per code), counts of each full list, and truncated true when a list was cut.
+ *   held facts, the first warnings (one per code), counts of each full list, and truncated true when a list was cut.
  */
 export function boundedInsert(data: Record<string, unknown>, fullResult = false): Record<string, unknown> {
   if (fullResult) return data;
   const counts: Record<string, unknown> = {};
   let truncated = false;
-  for (const key of [...INSERT_RECORDS, "warnings"] as const) {
+  for (const key of [...INSERT_RECORDS, "held", "warnings"] as const) {
     const list = data[key] as JsonList;
-    const kept = key === "warnings" ? firstWarnings(list) : list.slice(0, DEFAULT_PAGE_LIMIT).map((r) => r.id);
+    const page = list.slice(0, DEFAULT_PAGE_LIMIT);
+    const kept = key === "warnings" ? firstWarnings(list) : key === "held" ? page : page.map((r) => r.id);
     counts[key] = list.length;
     truncated ||= kept.length < list.length;
     data[key] = kept;
@@ -503,11 +514,11 @@ export const TOOLS: Tool[] = [
     description:
       "Check whether the graph holds what a question asks about before retrieving or answering. terms are the key " +
       "phrases of the question (names, types, attributes); pass them when you can, else they are read from the " +
-      "question. Each term is matched to entities, types, definitions, relation types, property keys, or a quotable " +
-      "source passage holding all its words; a schema term with nothing stored for it is schema_only and counts as " +
+      "question. Each term is matched to entities, types, definitions, relation types, property keys, a quotable " +
+      "source passage holding all its words, or a stored property value (matched_values); a schema term with nothing stored for it is schema_only and counts as " +
       "missing. verdict is answerable, partial (missing lists " +
       "what the graph lacks), uncertain (matched entities are not connected within depth hops, or only through a hub, " +
-      "or the terms passages cover share no passage), or not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so " +
+      "or the terms passages cover share no passage), or not_answerable. missing_information gives the reason for each gap, and ambiguities the terms several entities match, so ask which one is meant. A note means the check is lexical and embedding seeds may still find the missing terms, so " +
       "try retrieve before concluding. truncated true means the store judged only the rows the question names and " +
       "those within depth hops, so a missing term may still be stored. as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at judges only what " +
       "the graph held at that time, leaving out facts and corrections written later.",
@@ -558,15 +569,18 @@ export const TOOLS: Tool[] = [
       "Suggest a schema from what the namespace stores: each entity type with its property names, inferred types, " +
       "and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend " +
       "returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties). " +
-      'min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema.',
+      "min_count drops types and properties seen on fewer items. counts returns the schema as draft beside how many " +
+      'stored items back each type, property, and endpoint type. format "neo4j" renders it as a Neo4j graph schema.',
     input: {
       extend: z.boolean().default(false),
       min_count: safeInt().min(1).default(1),
+      counts: z.boolean().default(false),
       format: z.enum(["selfgraph", "neo4j"]).default("selfgraph"),
     },
     run: async (g, a) => {
-      const suggested = await g.suggestSchema({ extend: a.extend, min_count: a.min_count });
-      return a.format === "neo4j" ? toNeo4jOntology(suggested) : suggested;
+      const found = await g.suggestSchema({ extend: a.extend, min_count: a.min_count, counts: true });
+      const draft = a.format === "neo4j" ? toNeo4jOntology(found.draft) : found.draft;
+      return a.counts ? { draft, counts: found.counts } : draft;
     },
   }),
   tool({
@@ -588,7 +602,7 @@ export const TOOLS: Tool[] = [
     input: { namespace: str },
     run: async (g, a) => {
       requireNamespace(a.namespace);
-      const next = { ...(settings ?? settingsFromEnv()), namespace: a.namespace };
+      const next = { ...(settings ?? settingsFromEnv()), namespace: a.namespace, namespace_from: null };
       const switched = buildGraph(next, g.store);
       telemetryOwners.get(switched)!.telemetry = telemetryOwners.get(g)!.telemetry;
       telemetryOwners.get(switched)!.finishes_incomplete = toolsSetting(next.tools) !== "core";
@@ -597,7 +611,9 @@ export const TOOLS: Tool[] = [
         settings = next;
         graph.set(switched);
       } else selected.graph = switched;
-      heldEvidence().length = 0;
+      const evidence = heldEvidence();
+      evidence.length = 0;
+      evidenceGraphs.set(evidence, switched);
       const listed = await switched.namespaces();
       const held = listed.find((n) => n.namespace === a.namespace);
       const similar = similarNamespaces(a.namespace, listed);
@@ -814,7 +830,8 @@ export const TOOLS: Tool[] = [
       "as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's " +
       "changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none " +
       "does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each " +
-      "unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve.",
+      "unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve. " +
+      "tests lists in reached only what is in test code, to find the tests to run.",
     input: {
       entity_id: optStr,
       direction: z.enum(["in", "out"]).default(IMPACT_DEFAULTS.direction),
@@ -825,6 +842,7 @@ export const TOOLS: Tool[] = [
       known_at: optStr,
       changes: z.union([z.string(), z.record(z.string(), z.array(z.array(safeInt())))]).nullish(),
       at_commit: optStr,
+      tests: z.boolean().default(false),
     },
     run: (g, a) => {
       if ((a.entity_id == null) === (a.changes == null)) {
@@ -838,6 +856,7 @@ export const TOOLS: Tool[] = [
         as_of: a.as_of,
         known_at: a.known_at,
         at_commit: a.at_commit,
+        tests: a.tests,
       };
       return a.entity_id == null ? g.code.changeImpact(a.changes!, options) : g.code.impact(a.entity_id, options);
     },
@@ -1363,7 +1382,8 @@ export const TOOLS: Tool[] = [
       "versions that took effect in it. at_commit (a git commit SHA, or a unique prefix) reads the code graph as " +
       "indexed at that commit, or at its nearest indexed ancestor, by setting known_at. strategy, " +
       "seeds (bm25, synonyms, embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph " +
-      "records by relevance before the budget, default to the server's level. hubs lists entities with 50 or more " +
+      "records by relevance before the budget, default to the server's level. diversity (0 to 1, default 0) moves " +
+      "records that repeat the words of a higher one down before the budget. hubs lists entities with 50 or more " +
       "relations the walk reached; context lines through one are marked (via hub), as weak links. skip_hubs stops the " +
       "walk at hubs. Pass entity_ids (from find_entities) instead of query to start from those entities as the seeds. " +
       "context_format can be prompt (default), compact, markdown, or json. " +
@@ -1390,6 +1410,7 @@ export const TOOLS: Tool[] = [
       skip_hubs: z.boolean().default(false),
       numbered: z.boolean().default(false),
       rerank,
+      diversity: fraction.default(0),
       context_format: z.enum(CONTEXT_FORMATS).default("prompt"),
       include_subgraph: z.boolean().default(false),
       format: z.enum(["json", "mermaid"]).default("json"),
@@ -1415,9 +1436,10 @@ export const TOOLS: Tool[] = [
           seeds: a.seeds,
           numbered: a.numbered ? held.length + 1 : false,
           rerank: a.rerank,
+          diversity: a.diversity,
           context_format: a.context_format,
         });
-        held.push(...(result.evidence ?? []));
+        if ((evidenceGraphs.get(held) ?? g) === g) held.push(...(result.evidence ?? []));
         return result;
       };
       const result = await (a.numbered ? inEvidenceTurn(held, fetch) : fetch());
@@ -1704,6 +1726,7 @@ function heldEvidence(): ContextEvidence[] {
   return evidenceScope.getStore() ?? sessionEvidence;
 }
 const evidenceTurns = new WeakMap<ContextEvidence[], Promise<unknown>>();
+const evidenceGraphs = new WeakMap<ContextEvidence[], SelfGraph>();
 
 /**
  * Run a numbered retrieve after the session's earlier ones settle, so concurrent calls never share a number.
@@ -1749,6 +1772,7 @@ export async function configure(value: GraphSettings | null = null): Promise<voi
 
 /** Close the cached graph and its store, if one is open, so an embedding process can exit; the next tool call reopens it. */
 export async function close(): Promise<void> {
+  evidenceGraphs.delete(sessionEvidence);
   await graph.release(async (g) => {
     await g.close().catch(() => undefined);
     await releaseStore(g.store, true).catch(() => undefined);
@@ -2016,20 +2040,18 @@ export function unknownTool(name: string, readOnly: boolean, tools: string, pinn
       );
     }
   }
-  return new ValidationError(`unknown tool ${pyRepr(name)}`);
+  const served = servedTools(readOnly, tools, pinned).map((t) => t.name);
+  return new ValidationError(`unknown tool ${pyRepr(name)}${didYouMean(suggestKey(name, served.sort()))}`);
 }
 
 interface CallToolRequest {
   params: { name: string; arguments?: Record<string, unknown> };
 }
 
+type RequestHandler = (request: CallToolRequest, extra: { signal: AbortSignal }) => unknown;
+
 interface McpServerLike {
-  server: {
-    setRequestHandler(
-      schema: unknown,
-      handler: (request: CallToolRequest, extra: { signal: AbortSignal }) => Promise<unknown>,
-    ): void;
-  };
+  server: { setRequestHandler(schema: unknown, handler: RequestHandler): void };
   registerTool(
     name: string,
     config: { description: string; inputSchema: z.ZodType; annotations: ToolAnnotations },
@@ -2100,6 +2122,33 @@ async function respond(
 }
 
 /**
+ * The input schema a tool advertises, with the description of each option.
+ *
+ * @param tool (Tool): the tool.
+ * @return (z.ZodType): the schema.
+ */
+function describedInput(tool: Tool): z.ZodType {
+  const texts = TOOL_OPTIONS[tool.name] ?? {};
+  const shape = Object.entries(tool.input).map(([name, type]) => [
+    name,
+    texts[name] ? (type as z.ZodType).describe(texts[name]) : type,
+  ]);
+  return z.looseObject(Object.fromEntries(shape));
+}
+
+/**
+ * The output schema a tool advertises: its result, or the error result of a failed call.
+ *
+ * @param tool (string): the tool name.
+ * @return (Record<string, unknown>): the JSON Schema; a plain object for a tool with no typed result.
+ */
+export function outputSchema(tool: string): Record<string, unknown> {
+  const output = TOOL_OUTPUTS[tool];
+  if (!output) return { type: "object" };
+  return { ...output, $defs: Object.fromEntries(output.$defs.map((name) => [name, RESULT_MODELS[name]])) };
+}
+
+/**
  * Create an MCP server with the configured profile's tools, only its reads when read-only, requiring @modelcontextprotocol/sdk.
  *
  * @param name (string): the server name.
@@ -2113,16 +2162,23 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
     "the MCP server needs '@modelcontextprotocol/sdk'; npm install @modelcontextprotocol/sdk",
     SelfGraphError,
   );
-  const { CallToolRequestSchema } = await loadOptional<{ CallToolRequestSchema: unknown }>(
-    "@modelcontextprotocol/sdk/types.js",
-    "the MCP server needs '@modelcontextprotocol/sdk'",
-    SelfGraphError,
-  );
+  const { CallToolRequestSchema, ListToolsRequestSchema } = await loadOptional<{
+    CallToolRequestSchema: unknown;
+    ListToolsRequestSchema: unknown;
+  }>("@modelcontextprotocol/sdk/types.js", "the MCP server needs '@modelcontextprotocol/sdk'", SelfGraphError);
   const current = settings ?? settingsFromEnv();
   const readOnly = switchSetting(current.read_only);
   const instructions = readOnly ? READ_ONLY_INSTRUCTIONS : INSTRUCTIONS;
   const server = new McpServer({ name, version }, { instructions });
   server.validateToolInput = async (_tool, args) => args;
+  const setHandler = server.server.setRequestHandler.bind(server.server);
+  server.server.setRequestHandler = (schema, handler) =>
+    setHandler(schema, async (request, extra) => {
+      const result = await handler(request, extra);
+      if (schema !== ListToolsRequestSchema) return result;
+      const { tools: listed } = result as { tools: Array<{ name: string }> };
+      return { ...(result as object), tools: listed.map((t) => ({ ...t, outputSchema: outputSchema(t.name) })) };
+    });
   const hinted = new Set<string>();
   const profile = toolsSetting(current.tools);
   const pinned = pinnedNamespace(current);
@@ -2134,7 +2190,7 @@ export async function buildServer(name = "selfgraph"): Promise<McpServerLike> {
       t.name,
       {
         description: t.description,
-        inputSchema: z.looseObject(t.input),
+        inputSchema: describedInput(t),
         annotations: toolAnnotations(t.name, profile, remote),
       },
       (args, extra) => respond(t, args, hinted, tools, extra.signal, undefined, profile),
@@ -2183,7 +2239,9 @@ export function maintenanceSchedule(checked: GraphSettings, options: Maintenance
         field: "maintenance_prune",
       },
     );
-  return { seconds, prune: scheduledPrune(prune as PruneOptions) };
+  const planned = scheduledPrune(prune as PruneOptions);
+  checkPrune(planned);
+  return { seconds, prune: planned };
 }
 
 /**
@@ -2343,6 +2401,13 @@ export function httpOptions(options: HttpOptions): { host: string; port: number;
     throw new ValidationError(
       "the token has leading or trailing whitespace or a control character, which no HTTP client can send; " +
         "remove it, such as a \\r left by a file saved with Windows line endings",
+      { code: "invalid_setting", field: "token" },
+    );
+  }
+  if (token !== null && /[^ -~]/.test(token)) {
+    throw new ValidationError(
+      "the token has a character outside ASCII, which HTTP clients refuse or encode differently; " +
+        "pass a random one, such as the output of openssl rand -hex 32",
       { code: "invalid_setting", field: "token" },
     );
   }

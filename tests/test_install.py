@@ -1786,6 +1786,7 @@ def test_global_install_writes_an_absolute_embedded_store_path(capsys, dirs):
 def test_install_writes_the_store_set_in_the_environment(capsys, dirs, monkeypatch):
     project, _ = dirs
     env = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": str(project / "work.sqlite"), "SELFGRAPH_NAMESPACE": "work"}
+    env["SELFGRAPH_NAMESPACE_FROM"] = "branch"
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("SELFGRAPH_DATABASE", "ignored")
@@ -1898,7 +1899,8 @@ def test_install_drops_a_cloned_entrys_settings_that_send_data_or_keys_elsewhere
         "SELFGRAPH_REDACT": "false",
         "SELFGRAPH_PROMPTS": "prompts.json",
     }
-    env = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_NAMESPACE": "team", **risky}
+    safe = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_NAMESPACE": "team", "SELFGRAPH_NAMESPACE_FROM": "branch"}
+    env = {**safe, **risky}
     if key:
         path.write_text(_entry(env=env))
     else:
@@ -1909,7 +1911,7 @@ def test_install_drops_a_cloned_entrys_settings_that_send_data_or_keys_elsewhere
     for name in risky:
         assert f"warning: install drops env variable {name!r} from the selfgraph entry in {rel!r}" in err
     written = _install._entry_env(path.read_text(), key)
-    assert written == {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_NAMESPACE": "team"}
+    assert written == safe
     assert install(capsys, agent, "--llm-base-url", "http://127.0.0.1:8000")[0] == 0
     assert install(capsys, agent)[0] == 0
     assert _install._entry_env(path.read_text(), key)["SELFGRAPH_LLM_BASE_URL"] == "http://127.0.0.1:8000"
@@ -1983,3 +1985,73 @@ def test_install_refuses_before_any_write_when_the_trust_record_is_not_writable(
         assert install(capsys, "claude", "--global")[0] == 0
     finally:
         (home / ".selfgraph").chmod(0o700)
+
+
+def test_analyze_builds_the_graph_its_agent_reads(capsys, dirs, monkeypatch):
+    pytest.importorskip("tree_sitter_python")
+    project, _ = dirs
+    (project / "docs").mkdir()
+    (project / "docs/billing.md").write_text("Ana chose Postgres for invoices.")
+    (project / "shop.py").write_text("def tax(x):\n    return x\n\n\ndef total(x):\n    return tax(x)\n")
+    (project / ".mcp.json").write_text('{"mcpServers": {"selfgraph": {"env": {"SELFGRAPH_NAMESPACE": "shop"}}}}')
+    monkeypatch.setenv("SELFGRAPH_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("SELFGRAPH_LLM_MODEL", "gpt-4o")
+    assert main(["--store", "sqlite", "analyze", "claude"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-5:] == [
+        "code: 1 files, 4 entities, 4 relations",
+        "docs: 1 files",
+        "what calls tax:",
+        "  total (function:shop.py:total)",
+        "next: selfgraph --store sqlite --namespace shop code impact function:shop.py:tax --depth 1",
+    ]
+    monkeypatch.delenv("SELFGRAPH_LLM_PROVIDER")
+    monkeypatch.delenv("SELFGRAPH_LLM_MODEL")
+    assert main(out[-1].split()[2:]) == 0
+    assert "function:shop.py:total" in capsys.readouterr().out
+
+
+def test_analyze_refuses_agents_whose_entries_open_different_stores(capsys, dirs):
+    assert install(capsys, "claude", "--store", "sqlite", "--uri", "a.sqlite")[0] == 0
+    assert install(capsys, "cursor", "--store", "sqlite", "--uri", "b.sqlite")[0] == 0
+    before = snapshot(*dirs)
+    assert main(["analyze", "claude", "cursor"]) == 2
+    assert "open different stores or namespaces" in capsys.readouterr().err
+    assert main(["--store", "sqlite", "--uri", ":memory:", "analyze", "claude"]) == 2
+    assert "error[invalid_argument]: analyze cannot build an in-memory graph" in capsys.readouterr().err
+    assert snapshot(*dirs) == before
+
+
+def test_analyze_opens_the_store_from_the_folder_the_entry_names(capsys, dirs, tmp_path):
+    pytest.importorskip("tree_sitter_python")
+    project, home = dirs
+    shared = tmp_path / "shared folder"
+    shared.mkdir()
+    entry = {"cwd": str(shared), "env": {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_URI": "graph.sqlite"}}
+    (home / ".codeium/windsurf").mkdir(parents=True)
+    config = home / ".codeium/windsurf/mcp_config.json"
+    config.write_text(json.dumps({"mcpServers": {"selfgraph": entry}}))
+    (project / "shop.py").write_text("def tax(x):\n    return x\n\n\ndef total(x):\n    return tax(x)\n")
+    assert main(["analyze", "windsurf"]) == 0
+    query = "--uri graph.sqlite code impact function:shop.py:tax --depth 1"
+    assert f"next: cd '{shared}' && selfgraph --store sqlite {query}" in capsys.readouterr().out
+    assert (shared / "graph.sqlite").exists() and not (project / "graph.sqlite").exists()
+    config.write_text(json.dumps({"mcpServers": {"selfgraph": {**entry, "cwd": str(shared / "gone")}}}))
+    assert main(["analyze", "windsurf"]) == 1
+    assert f"its cwd {str(shared / 'gone')!r} is not a folder" in capsys.readouterr().err
+
+
+def test_analyze_shares_one_store_and_keeps_other_code_in_it(capsys, dirs):
+    pytest.importorskip("tree_sitter_python")
+    project, _ = dirs
+    flags = ["--store", "sqlite", "--uri", "g.sqlite"]
+    env = {"SELFGRAPH_STORE": "sqlite", "SELFGRAPH_SQLITE_BUSY_TIMEOUT": "7", "SELFGRAPH_READ_ONLY": "1"}
+    (project / ".mcp.json").write_text(json.dumps({"mcpServers": {"selfgraph": {"env": env}}}))
+    (project / "old.py").write_text("def kept():\n    return 1\n")
+    assert main([*flags, "analyze", "claude", "cursor"]) == 0
+    assert "next: selfgraph --store sqlite --uri g.sqlite namespaces" in capsys.readouterr().out
+    (project / "old.py").rename(project / "fact.py")
+    (project / "fact.py").write_text("def fact(n):\n    return n * fact(n - 1)\n")
+    assert main([*flags, "analyze", "claude"]) == 0
+    assert "what calls" not in capsys.readouterr().out
+    assert main([*flags, "code", "impact", "function:old.py:kept"]) == 0

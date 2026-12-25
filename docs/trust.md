@@ -41,13 +41,14 @@ report = await graph.readiness()
 | `type_off_schema` | With a schema, an entity or relation type it does not declare. A placeholder is left out. |
 | `missing_required_property` | With a schema, an entity or current relation lacks a required property. |
 | `property_type_mismatch` | With a schema, a stored property value is not of its declared type. |
+| `property_rule_violation` | With a schema, a stored property value breaks its `enum`, `minimum`, `maximum`, or `pattern`. |
 | `endpoint_type_violation` | With a schema, a current relation joins entity types the schema does not allow at that end. |
 | `cardinality_violation` | With a schema, an entity has more current relations of a type than its `max_count`. The sample holds the entity. `min_count` is not checked. |
 | `unresolved_placeholder` | A [placeholder](inserting.md#references-to-entities-not-yet-inserted) that no insert has filled in yet. |
 | `missing_trgm_index` | A display column that a [Postgres store](backends.md#postgres-tables-read-only) finds names in has no pg_trgm index, so each name lookup scans its table. The sample holds the `CREATE INDEX` to run for each column, naming the table and the column. |
 | `similar_namespace` | The namespace holds no entities, and the sample names the namespaces holding data whose names differ from it only by case or by `-`, `_`, `.`, and spaces, such as `Project-A` for `project_a`. |
 
-The four schema codes use the names of the [insert warnings](errors.md#warning-codes) and check
+The five schema codes use the names of the [insert warnings](errors.md#warning-codes) and check
 what is already stored, so you can see what to clean up before you set
 `schema_mode="strict"`. A placeholder is left out of them.
 
@@ -97,6 +98,8 @@ The first of these that the graph holds covers the term:
 4. A relation type.
 5. A property or preference key.
 6. A source passage `retrieve` can quote, at `as_of` when set.
+7. A string property value of an entity that holds every word of the term, on whole
+   words, as in `badge: "Zeta 7"`.
 
 - Matching is lexical and ignores a plain plural ending. Kinds 2 to 5 also match part
   of a word, from three letters, as in [seeding](retrieval.md#how-it-works).
@@ -138,12 +141,36 @@ gives `张伟` and `工作`, and "田中太郎はどこで働いていますか�
 
 | Verdict | When |
 |---------|------|
-| `answerable` | Every term is covered, and the entities matched by different terms connect within `depth` hops. |
+| `answerable` | Every term is covered, and the entities matched by different terms, or holding their values, connect within `depth` hops. |
 | `partial` | Some terms are covered and some are not; `missing` lists them. |
 | `uncertain` | Every term is covered, but matched entities do not connect, or connect only through a hub (`hub_only`), or no one passage covers every term that passages cover. |
 | `not_answerable` | No term is covered, by the graph or by any stored passage. |
 
 Passages connect terms only when one passage covers them all.
+
+### What is missing, and what is ambiguous
+
+The report says why a question falls short, so an agent can tell the user or ask back:
+
+- `missing_information` lists `{reason, terms}`. It is empty when the verdict is
+  `answerable`, and never empty otherwise.
+
+  | `reason` | Means |
+  |----------|-------|
+  | `not_stored` | Nothing the check reads holds the term. |
+  | `schema_only` | The schema declares the term, but the graph holds nothing of it. |
+  | `not_connected` | Both terms are stored, but no path within `depth` hops joins them. |
+  | `hub_only` | Only a path through a hub joins the two terms. |
+  | `no_shared_passage` | Passages cover these terms, but no one passage covers them all. |
+  | `no_terms` | The question has only stopwords and dates. |
+
+- `ambiguities` lists `{term, count, entities}` for a term that several entities match,
+  when no single one has it as its whole name or alias. `entities` holds the first 10 as
+  `{id, name, type}`. An ambiguity does not change the verdict.
+- `matched_values` lists `{term, entity_id, property, value}`, up to 10 per term, for the
+  terms that kinds 1 to 5 do not cover. `value` is cut to 200 characters. Numbers, lists,
+  and relation properties are not read. Only the first 200 values of a term count
+  toward connecting it.
 
 ### The report
 

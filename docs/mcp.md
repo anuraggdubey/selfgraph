@@ -112,7 +112,7 @@ variables:
 | Who wrote the entry last | Variables kept |
 |--------------------------|----------------|
 | Install, as recorded in `~/.selfgraph/install-trust.json` | All but `SELFGRAPH_TOOLS` and `SELFGRAPH_ALLOW_REMOTE_CODE` |
-| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
+| Anyone else, such as a cloned repository | Only those that cannot send data or keys to another server: `SELFGRAPH_STORE`, `SELFGRAPH_START_LOCAL`, `SELFGRAPH_NAMESPACE`, `SELFGRAPH_NAMESPACE_FROM`, `SELFGRAPH_LEVEL`, `SELFGRAPH_MAX_TIER`, `SELFGRAPH_SCHEMA_MODE`, `SELFGRAPH_RESOLVER`, `SELFGRAPH_CONTRADICTION`, `SELFGRAPH_READ_ONLY`, `SELFGRAPH_LLM_TIMEOUT`, `SELFGRAPH_LLM_CONCURRENCY`, `SELFGRAPH_LLM_MAX_TOKENS`, `SELFGRAPH_SQLITE_BUSY_TIMEOUT`, `SELFGRAPH_OUTPUT`, `SELFGRAPH_MAINTENANCE_EVERY`, and `SELFGRAPH_TELEMETRY`, so a shared `SELFGRAPH_TELEMETRY=false` stays. `SELFGRAPH_TELEMETRY_URL` is dropped, since it chooses where reports go. Pass a connection or LLM setting, such as `--uri` or `--llm-base-url`, again. |
 
 Install prints a warning on stderr for each key it drops, such as `cwd`, `envFile`,
 `--tools`, or `--read-only`. When the trust file is not writable, a project install
@@ -247,7 +247,8 @@ startup, then once per interval, from `1m` to `2w`. It is off by default.
 `maintenance_prune` arguments for each run as a JSON object. With no criterion,
 each run prunes orphans and the history retired over 30 days ago, as
 [`maintenance run`](maintenance.md#schedule) does. A run deletes only with
-`"dry_run": false`, which a read-only server refuses at startup. Add
+`"dry_run": false`, which a read-only server refuses at startup. An argument a
+prune would reject, such as a `min_relevance` above 1, also fails at startup. Add
 `"max_delete": N` to fail a run, with `delete_limit` and no deletes, whose plan
 lists more than N entities and relations.
 
@@ -288,7 +289,8 @@ exits with status 130 (SIGINT) or 143 (SIGTERM).
   ([secrets](cli.md#secrets)). A token with leading or trailing whitespace or a
   control character, such as a `\r` from a file with Windows line endings,
   fails at startup with `invalid_setting` on `token`, since no HTTP client can
-  send it.
+  send it. So does one with a character outside ASCII, which clients refuse or
+  encode differently.
 - **Startup line.** The server prints one line on stderr with its URL and how
   requests authenticate:
 
@@ -435,6 +437,9 @@ With `--no-pin-namespace` it also serves `use_namespace` and `run_cypher`.
 Arguments keep the library's names.
 Optional ones are in brackets.
 
+The tool list gives a description for every argument, and an
+[output schema](#output-schemas) for the insert and record tools.
+
 `list_*`, the evidence tools, and `entity_merges` also take `[limit]` (1 to 1000,
 default 50) and `[cursor]`.
 
@@ -444,14 +449,14 @@ default 50) and `[cursor]`.
 | `check_answerable` | `question`, `[terms]`, `[as_of]`, `[known_at]`, `[depth]` ([check_answerable](trust.md#check_answerable)) |
 | `get_schema` | `[format]` (`selfgraph`, `neo4j`, or `ossie`) |
 | `draft_schema_from_tables` | `tables` (table metadata list), `[name]` (schema name); read-only, reads no rows and opens no connection |
-| `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
+| `suggest_schema` | `[extend]`, `[min_count]` (default 1), `[counts]`, `[format]` (`selfgraph` or `neo4j`) ([suggesting a schema](schema.md#suggesting-a-schema-from-the-graph)) |
 | `list_namespaces` | none ([several graphs](#several-graphs)) |
 | `use_namespace` | `namespace` ([several graphs](#several-graphs)) |
 | `upsert_text`, `insert_text` | `text`, `[source_id]`, `[event_time]`, `[metadata]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[instructions]`, `[prompts]`, `[replace_source]`, `[chunking]` (`tokens` or `markdown`, see [markdown chunking](inserting.md#markdown)), `[facts]` (stored with the text instead of extracting, with the same typed schema as `insert_facts`, see [facts with their text](inserting.md#facts-with-their-text)), `[force]` (extract text the source already holds [again](inserting.md#inserting-the-same-text-again)), `[restate]` (default true; false finishes a version written [over several calls](inserting.md#facts-with-their-text)), `[full_result]` (default false; [result size](#result-size)) |
 | `upsert_facts`, `insert_facts` | `facts` (an object with `entities`, `relations`, `preferences`, `decisions`, each field typed and described in the tool schema; an endpoint is an id or `{type, name}`, see [from facts](inserting.md#from-facts)), `[source_id]`, `[event_time]`, `[resolver]`, `[contradiction]`, `[schema]`, `[schema_mode]`, `[placeholders]` ([placeholders](inserting.md#references-to-entities-not-yet-inserted)), `[full_result]` (default false; [result size](#result-size)) |
 | `index_code` | `[paths]` (local directories inside the working directory or, with `--allow-remote-code`, remote git URLs, default the directory itself), `[ref]` (remote branch, tag or commit), `[languages]`, `[remove_missing]` (default true) ([indexing code](#indexing-code)) |
 | `sync_folder` | `directory` (inside the working directory), `[globs]` (default `**/*.md` and `**/*.txt`), `[remove_missing]` (default false), `[resolver]`, `[contradiction]`, `[chunking]` (`tokens` or `markdown`), `[force]` (default false), `[full_result]` (default false; [result size](#result-size)) ([syncing a folder](#syncing-a-folder)) |
-| `code_impact` | `entity_id` or `changes` (unified diff text, or each path's `[start, end]` line ranges, [impact of a change](code.md#impact-of-a-change)), `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS`, `CONSTRUCTS`, and `REFERENCES`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]`, `[at_commit]` ([reading at a commit](code.md#reading-at-a-commit)) ([impact](code.md#impact)) |
+| `code_impact` | `entity_id` or `changes` (unified diff text, or each path's `[start, end]` line ranges, [impact of a change](code.md#impact-of-a-change)), `[direction]` (`in`, the default, or `out`), `[types]` (default `CALLS`, `CONSTRUCTS`, and `REFERENCES`), `[max_depth]` (default none), `[limit]` (default 500), `[as_of]`, `[known_at]`, `[at_commit]` ([reading at a commit](code.md#reading-at-a-commit)), `[tests]` (default false, [tests that reach a symbol](code.md#tests-that-reach-a-symbol)) ([impact](code.md#impact)) |
 | `create_entity` | `name`, `type`, `[id]`, `[aliases]`, `[external_ids]`, `[properties]` |
 | `update_entity` | `id`, `[name]`, `[type]`, `[aliases]`, `[external_ids]`, `[properties]`, `[remove_aliases]`, `[remove_properties]` |
 | `list_entities` | `[type]`, `[name]`, `[placeholder]` (true for placeholders only, false for the rest) |
@@ -483,7 +488,7 @@ default 50) and `[cursor]`.
 | `list_sources` | none ([sources](resources.md#sources)) |
 | `get_source` | `source_id` |
 | `forget_source` | `source_id`, `mode` (`retire` or `erase`), `[dry_run]` (default false, `erase` only) ([sources](resources.md#sources)) |
-| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[include_subgraph]` (default false; [result size](#result-size)), `[format]` (`json` or `mermaid`, default `json`) |
+| `retrieve` | `[query]` or `[entity_ids]` (one of them; see [from entity ids](retrieval.md#from-entity-ids)), `[strategy]` (`bfs`, `dfs`, or `ppr`), `[depth]`, `[k]`, `[max_nodes]`, `[budget_tokens]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]` (a git commit, [reading at a commit](code.md#reading-at-a-commit)), `[seeds]`, `[skip_hubs]`, `[numbered]` ([citations](#citations)), `[rerank]`, `[diversity]` (0 to 1, default 0; [diversity](retrieval.md#diversity)), `[include_subgraph]` (default false; [result size](#result-size)), `[format]` (`json` or `mermaid`, default `json`) |
 | `check_citations` | `answer` ([citations](#citations)) |
 | `search` | `query`, `[types]`, `[kinds]` (`entity`, `passage`), `[k]` (default 20), `[seeds]`, `[rerank]`, `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]` ([search](retrieval.md#search)) |
 | `neighbors` | `entity_id`, `[depth]` (1 to 4, default 1), `[direction]` (`out`, `in`, or `both`), `[types]`, `[limit]` (default 100), `[as_of]`, `[known_at]`, `[valid_from]`, `[valid_to]`, `[valid_mode]`, `[at_commit]`, `[format]` (`json` or `mermaid`, default `json`) ([navigating](retrieval.md#navigating-the-graph)) |
@@ -524,7 +529,7 @@ the most data return a bounded result by default.
 - `insert_facts`, `insert_text`, `upsert_facts`, and `upsert_text` return ids
   and counts: `entities`, `relations`, `preferences`, `decisions`, and `merges`
   list the ids of their first 50 records, and `source_diff`'s `kept`, `added`,
-  and `retired` their first 50 ids. `warnings` holds the first warning of each
+  and `retired` their first 50 ids. `held` keeps its first 50 facts. `warnings` holds the first warning of each
   code, then the earliest others, up to 50. `counts` gives the full length of
   each list (`counts.source_diff` for `source_diff`), and `truncated` is true
   when a list was cut. `status` and `outcomes` are kept as the
@@ -542,6 +547,16 @@ The SDK and the CLI still return the full result, except `selfgraph sync`,
 which bounds each insert result as `sync_folder` does unless `--full-result`
 is given.
 
+### Output schemas
+
+Both servers list the same `outputSchema` for each tool. For the insert tools
+and the `get_*`, `list_*`, `find_entities`, `*_versions`, evidence, and merge
+record tools of entities, relations, preferences, and decisions, it describes
+every field of the result, and the error result, so a client can check
+`structuredContent` against it. A list, or a record that may be null, is in the
+`result` field. A field that can be null or empty is never required, since the
+reply leaves it out. The other tools list a plain object.
+
 ### Citations
 
 `retrieve` with `numbered: true` numbers the context records and lists them in
@@ -553,6 +568,8 @@ get distinct numbers.
 `check_citations` checks an answer against all the evidence numbered
 `retrieve` calls returned in the session. Each client session, over stdio or
 [HTTP](#over-http), keeps its own. `use_namespace` and `configure()` clear it.
+A numbered `retrieve` still running when `use_namespace` switches returns its
+records, but `check_citations` does not accept them in the new namespace.
 With no numbered evidence in the session, `check_citations` fails with
 `invalid_argument` and no `field`.
 
@@ -688,6 +705,12 @@ graphs without a restart.
   file, which only one process can open at a time.
 - The other tools take no `namespace` argument. Switch first, then call them.
   `run_cypher` still sees every namespace.
+
+With `--namespace-from branch` or `worktree` the server starts in
+[the graph of its branch or worktree](backends.md#a-graph-per-branch-or-worktree).
+It reads the branch once, when the first tool call opens the graph, so restart it
+after switching branches. `list_namespaces` shows the graph in use, and
+`use_namespace` takes the full name, such as `default:branch:main`.
 
 ### Pinning the namespace
 
@@ -876,7 +899,8 @@ code.
 - An unknown argument names the closest one, and lists the tool's arguments when
   there are at most eight.
 - An unknown tool name fails as the result above, a `ValidationError` with code
-  `invalid_argument` (`unknown tool 'list_entitys'`).
+  `invalid_argument`, and names the closest tool the server has
+  (`unknown tool 'list_entitys'; did you mean 'list_entities'?`).
 - Over stdio, the Python server answers a request whose JSON holds an unpaired
   surrogate escape, such as `"\ud800"`, with a JSON-RPC error for its id: code
   `-32602`, message `request cannot contain unpaired surrogate characters`, and the

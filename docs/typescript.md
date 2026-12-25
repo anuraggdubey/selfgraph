@@ -69,6 +69,7 @@ unchanged.
 | `SelfGraph(store=..., llm=..., namespace=...)` | `new SelfGraph(store, { llm, namespace })` |
 | `SelfGraph.from_env()` / `SelfGraph.connect(...)` | `SelfGraph.fromEnv()` / `SelfGraph.connect({...})` |
 | `graph.run_cypher(q, params)` | `graph.runCypher(q, params)` |
+| `graph.query(plan)` | `graph.query(plan)` |
 | `graph.entities.create(name, type, id=..., properties=...)` | `graph.entities.create(name, type, { id, properties })` |
 | `graph.relations.versions(id, newest_first=False)` | `graph.relations.versions(id, { newest_first: false })` |
 | `graph.retrieve(q, max_nodes=100)` | `graph.retrieve(q, { max_nodes: 100 })` |
@@ -83,7 +84,7 @@ unchanged.
 | `Schema.from_neo4j_ontology(data)`, `schema.to_neo4j_ontology()` | `fromNeo4jOntology(data)`, `toNeo4jOntology(schema)` |
 | `Schema.from_tables(tables, name="sales")` | `fromTables(tables, { name: "sales" })` |
 | `SelfGraph(store, level="light", max_tier="balanced", embedder=e)`, `graph.tiers` | `new SelfGraph(store, { level: "light", max_tier: "balanced", embedder: e })`, `graph.tiers` |
-| `schema.to_ossie()` | `toOssie(schema)` |
+| `schema.to_ossie()`, `Schema.from_ossie(document)` | `toOssie(schema)`, `fromOssie(document)` |
 | `(await graph.diff(since)).timeline()` | `diffTimeline(await graph.diff(since))` |
 | `graph.check_answerable(q, terms=[...])`, `graph.readiness()`, `graph.namespaces()`, `graph.export_obsidian()`, `graph.export_facts()`, `graph.export_snapshot()`, `graph.import_snapshot(rows)`, `graph.drop_namespace(dry_run=True)`, `graph.suggest_schema(extend=True)` | `graph.checkAnswerable(q, { terms: [...] })`, `graph.readiness()`, `graph.namespaces()`, `graph.exportObsidian()`, `graph.exportFacts()`, `graph.exportSnapshot()`, `graph.importSnapshot(rows)`, `graph.dropNamespace({ dry_run: true })`, `graph.suggestSchema({ extend: true })` |
 | `graph.relations.certify(id, by="hr")` | `graph.relations.certify(id, { by: "hr" })` |
@@ -166,9 +167,10 @@ JSON. `npx @hydradb/selfgraph mcp` serves the same [MCP tools](mcp.md#tools).
 ## Known issues
 
 - HydraDB writes its Bolt handshake reply in more than one packet, and
-  neo4j-driver for JavaScript does not reassemble it. `HydraDBStore.initialize()`
-  opens a first pooled connection, and every query retries a failed handshake
-  with jitter. This is safe because nothing has run yet.
+  neo4j-driver for JavaScript does not reassemble it. SelfGraph joins the packets
+  before the driver reads them. When it cannot reach the driver's connection class,
+  such as in a bundled app, a query retries a failed handshake with jitter. This
+  is safe because nothing has run yet.
 - The `kuzu` npm package is deprecated upstream. The Python SDK depends on the
   same release.
   `LadybugStore` runs the same store on `@ladybugdb/core`.

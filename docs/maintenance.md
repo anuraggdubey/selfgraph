@@ -118,6 +118,10 @@ its endpoints, so a [scheduled](retrieval.md#scheduled-facts) relation and the
 one it displaces stay. A preference version that takes effect, or is retired,
 later than now keeps its subject, value, and `about_entity`.
 
+An applied prune checks `orphaned` and the scheduled versions again under its
+locks. An entity that gained a relation, preference, decision, merge, or evidence
+record since the scan is not orphaned, so it stays.
+
 `retired_before` compacts relation history and needs no other criterion.
 `min_relevance`, `older_than`, and `orphaned` do not apply to it, and
 `relation_types` narrows it as it narrows current relations. A time more than
@@ -246,7 +250,8 @@ to a number. Strict mode raises `schema_violation` and writes nothing.
 
 - **Rename:** `action="rename", from_key="old", to_key="new"` moves each value
   unchanged. If both keys exist, the entity id appears in `conflicts`; applying while
-  any conflict remains fails with `already_exists` and writes nothing.
+  any conflict remains fails with `already_exists`, naming the first such entity and
+  the key it already has, and writes nothing.
   Source and target keys must differ.
 - **Drop:** `action="drop", key="old"` removes the key wherever present.
 - **Default:** `action="default", key="status", value="active"` fills missing keys.

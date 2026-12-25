@@ -967,6 +967,29 @@ def test_historical_lists_find_retirement_on_a_future_effective_revision():
     assert listed(2035) == [(2, {"role": "two"}, utc(2024), latest.invalidated_known_at, False)]
     assert run(g.relations.list(as_of=utc(2030))).items == []
 
+    g = graph()
+    result = run(g.insert.facts({"relations": [works_at("acme", 2090)]}, source_id="hr"))
+    rid = result.relations[0].id
+    before = instant()
+    assert run(g.relations.list(include_invalidated=True)).items == []
+    run(g.sources.retire("hr", at=utc(2024)))
+    [stored] = run(g.relations.versions(rid))
+
+    def listed_future(**options):
+        page = run(g.relations.list(include_invalidated=True, **options))
+        return [
+            (r.id, r.revision, r.event_time, r.invalidated_at, r.invalidated_known_at, r.is_current) for r in page.items
+        ]
+
+    expected = [(rid, 1, utc(2090), utc(2024), stored.invalidated_known_at, False)]
+    assert listed_future() == expected
+    assert listed_future(as_of=utc(2030)) == expected
+    assert listed_future(as_of=utc(2030), known_at=instant()) == expected
+    assert listed_future(as_of=utc(2030), known_at=before) == []
+    assert listed_future(as_of=utc(2023)) == []
+    assert run(g.relations.list()).items == []
+    assert run(g.relations.list(as_of=utc(2090))).items == []
+
 
 def test_historical_retirement_lists_apply_event_time_corrections_at_known_at():
     g = graph()

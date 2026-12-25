@@ -27,9 +27,10 @@ from ._embedding_cache import EmbeddingCache
 from ._execution import _WRITE_WARNINGS, _WRITING, _store_call
 from ._export import facts_document, obsidian_vault
 from ._maintenance import index_lint, inspect, namespace_lint, scan_entities, scan_relations
+from ._plan import resolve_plan
 from ._redact import Redact, redactor
 from ._serde import L_ENTITY, L_EVIDENCE, L_SOURCE_VERSION, L_TRACE, aware, decode_evidence, now
-from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows
+from ._snapshot import check_snapshot, drop_rows, restore_rows, snapshot_rows, snapshot_schema
 from ._telemetry import UsageReporter, counted, telemetry_enabled
 from ._telemetry import telemetry_url as check_telemetry_url
 from ._tracing import neighbors_attributes, path_attributes, retrieve_attributes, search_attributes, traced_method
@@ -53,6 +54,7 @@ from .extraction.extractor import LLMExtractor
 from .extraction.prompts import check_prompts
 from .ids import (
     _require_namespace,
+    _require_unit,
     canonical_entity_id,
     decision_id,
     entity_id,
@@ -75,6 +77,7 @@ from .models import (
     ExtractionInstructions,
     ExtractionPrompts,
     GraphDiff,
+    HeldFact,
     InsertResult,
     InsertWarning,
     JsonValue,
@@ -82,6 +85,8 @@ from .models import (
     NamespaceInfo,
     NeighborsResult,
     PathResult,
+    QueryPlan,
+    QueryResult,
     Readiness,
     Relation,
     RetrievalResult,
@@ -120,6 +125,7 @@ from .schema import (
     ContradictionMode,
     Schema,
     SchemaMode,
+    SchemaSuggestion,
     as_schema,
     canonicalize_stored_types,
     contradiction_caps,
@@ -237,6 +243,7 @@ class _ConnectionOptions(TypedDict, total=False):
     tenant: str | None
     sub_tenant: str | None
     namespace: str
+    namespace_from: Literal["branch", "worktree", "off"] | None
     llm_provider: str | None
     llm_model: str | None
     llm_tasks: LLMTasks | str | None
@@ -307,6 +314,7 @@ class _RetrieveOptions(TypedDict, total=False):
     skip_hubs: bool
     numbered: bool | int
     rerank: tiers.RerankTier | None
+    diversity: float
     context_format: ContextFormat | ContextRenderer
 
 
@@ -658,11 +666,19 @@ class SelfGraph:
     async def initialize(self) -> None:
         """Create the store's ID constraints and indexes."""
         async with self._writing():
-            await self.store.initialize()
-            _warn_unisolated(self.store)
-            await self._load_schema()
-            require_schema_for_mode(self._schema_mode, self._schema)
+            await self._prepare()
             self._ready = True
+
+    async def _prepare(self, incoming: object = None) -> None:
+        """Initialize the store and load the namespace's stored schema.
+
+        @param incoming (object): the schema the coming write stores, which strict mode accepts, or None.
+        @return (None): nothing.
+        """
+        await self.store.initialize()
+        _warn_unisolated(self.store)
+        await self._load_schema()
+        require_schema_for_mode(self._schema_mode, self._schema or incoming)
 
     @asynccontextmanager
     async def _writing(self) -> AsyncIterator[None]:
@@ -836,6 +852,38 @@ class SelfGraph:
             raise cypher_rows_error(max_rows)
         return result
 
+    @_store_call
+    @counted("query")
+    async def query(self, plan: QueryPlan | Mapping[str, Any], **options: Unpack[_NoOptions]) -> QueryResult:
+        """Read rows with a typed plan instead of a Cypher string, on this graph's namespace only.
+
+        The plan names one node, or one relation between two nodes, and the fields to filter, return, and sort on. The
+        same plan runs on every store but Postgres, and cannot write. A relation is read in its current version.
+
+        Args:
+            plan: a QueryPlan, or a mapping with nodes, relations, where, select, order_by, and limit (1 to 1000).
+
+        Returns:
+            the rows, keyed by the selected fields, with the query and parameters the store ran.
+        """
+        check_options("query", options, [])
+        given = as_input(QueryPlan, plan, "query plan")
+        if given is None:
+            raise ValidationError("query plan cannot be null", field="plan")
+        reader = await self._reader()
+        wanted = resolve_plan(given, self._schema)
+        read = getattr(reader, "read_plan", None)
+        if read is None:
+            raise StoreError(f"{type(reader).__name__} cannot run a query plan", code="unsupported_read")
+        query, params, rows = await read(self.namespace, wanted)
+        columns = list(dict.fromkeys(given.select))
+        return QueryResult(
+            columns=columns,
+            rows=[{name: row[f"c{i}"] for i, name in enumerate(columns)} for row in rows],
+            query=query,
+            params=params,
+        )
+
     @overload
     async def retrieve(
         self, query: str, *, entity_ids: None = None, **options: Unpack[_RetrieveOptions]
@@ -868,6 +916,7 @@ class SelfGraph:
         skip_hubs: bool = False,
         numbered: bool | int = False,
         rerank: tiers.RerankTier | None = None,
+        diversity: float = 0.0,
         context_format: ContextFormat | ContextRenderer = "prompt",
         **options: Unpack[_NoOptions],
     ) -> RetrievalResult:
@@ -902,6 +951,8 @@ class SelfGraph:
                 evidence, or a whole number to start the numbering from.
             rerank: reorder the context records before the budget: "off", "lexical" for BM25,
                 "embeddings" for embedder similarity, or None for the graph's tier.
+            diversity: how far to move a context record that repeats the words of a higher one down before the
+                budget, from 0 for not at all to 1 for word overlap alone.
             context_format: a named or caller-supplied renderer.
 
         Returns:
@@ -927,6 +978,7 @@ class SelfGraph:
                 "skip_hubs",
                 "numbered",
                 "rerank",
+                "diversity",
                 "context_format",
             ],
         )
@@ -955,6 +1007,7 @@ class SelfGraph:
         max_nodes = int(max_nodes)
         budget_tokens = int(budget_tokens)
         _ops._require_bool("skip_hubs", skip_hubs)
+        _require_unit("diversity", diversity, finite=True, field="diversity")
         first = first_number(numbered)
         validate_context_format(context_format)
         as_of = await self._read_at(as_of, known_at, valid_from, valid_to, valid_mode, at_commit)
@@ -972,6 +1025,7 @@ class SelfGraph:
             skip_hubs=skip_hubs,
             numbered=first,
             rerank=rerank_tier,
+            diversity=diversity,
             context_format=context_format,
         )
 
@@ -1080,10 +1134,12 @@ class SelfGraph:
          See also search for ranked relevance; this checks term coverage and connectivity rather than ranking hits.
 
          Each term of the question (or each given term) is matched against entity names and aliases, then entity
-         types, definitions, relation types, and property and preference keys, then the quotable source passages; a
+         types, definitions, relation types, and property and preference keys, then the quotable source passages, then
+         the string property values of entities; a
         schema term covers a word only when the graph holds something of it, and once a term matches an entity only a
-         passage that names a matched entity covers a term. Entities matched by different terms must connect within
-         depth hops, and not only through a hub, and the terms passages cover must share one passage. The verdict is
+         passage that names a matched entity covers a term. Entities that different terms match, or
+         whose values hold them, must connect within depth hops, and not only through a hub, and the terms passages
+         cover must share one passage. The verdict is
          answerable, partial (some terms missing), uncertain (all covered but not connected, only through a hub, or
          over passages that share none), or not_answerable (no term covered by the graph or a passage). With
          embedding seeds, a report with missing terms carries a note that the check is lexical.
@@ -1097,7 +1153,8 @@ class SelfGraph:
              depth: the most hops between matched entities.
 
          Returns:
-             the verdict, each term's coverage, the missing terms, and the hub-only pairs.
+             the verdict, each term's coverage, the missing terms, the hub-only pairs, the matched stored values,
+             what is missing and why, and the terms several entities match.
         """
         check_options("check_answerable", options, ["terms", "as_of", "known_at", "depth"])
         if not isinstance(question, str) or not question.strip():
@@ -1308,11 +1365,21 @@ class SelfGraph:
         lint = [*issues, *indexes, *similar]
         return Readiness(ready=counts["entities"] > 0, reachable=True, counts=counts, lint=lint, **fields)
 
+    @overload
+    async def suggest_schema(
+        self, *, extend: bool = False, min_count: int = 1, counts: Literal[False] = False
+    ) -> Schema: ...
+
+    @overload
+    async def suggest_schema(
+        self, *, extend: bool = False, min_count: int = 1, counts: Literal[True]
+    ) -> SchemaSuggestion: ...
+
     @_store_call
     @counted("suggest_schema")
     async def suggest_schema(
-        self, *, extend: bool = False, min_count: int = 1, **options: Unpack[_NoOptions]
-    ) -> Schema:
+        self, *, extend: bool = False, min_count: int = 1, counts: bool = False, **options: Unpack[_NoOptions]
+    ) -> Schema | SchemaSuggestion:
         """Suggest a schema from what the namespace stores, reading every entity and current relation a page at a time.
 
         Each entity type gets its property names, each typed integer, float, boolean, datetime, string, or json as
@@ -1322,10 +1389,13 @@ class SelfGraph:
         @param extend (bool): return only what the graph schema does not declare yet: new types, relation types,
             endpoint types, and properties. Needs a graph schema.
         @param min_count (int): the fewest entities, relations, or values a type or property needs, at least 1.
-        @return (Schema): the suggested schema, every list in name order.
+        @param counts (bool): also count the stored items behind each type, property, and endpoint type suggested.
+        @return (Schema | SchemaSuggestion): the suggested schema, every list in name order; with counts, that
+            schema as draft beside its counts.
         """
-        check_options("suggest_schema", options, ["extend", "min_count"])
+        check_options("suggest_schema", options, ["extend", "min_count", "counts"])
         _ops._require_bool("extend", extend)
+        _ops._require_bool("counts", counts)
         _ops._require_int("min_count", min_count)
         if min_count < 1:
             raise ValidationError(f"min_count must be >= 1, got {min_count}", field="min_count")
@@ -1334,7 +1404,8 @@ class SelfGraph:
             raise ValidationError("extend needs a graph schema to compare against", code="schema_required")
         entities = await scan_entities(reader, self.namespace)
         relations = await scan_relations(reader, self.namespace, await self._read_at())
-        return suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
+        found = suggest_from_graph(entities, relations, self._schema, extend=extend, min_count=int(min_count))
+        return found if counts else found.draft
 
     @_store_call
     @counted("namespaces")
@@ -1424,9 +1495,14 @@ class SelfGraph:
         """
         check_options("import_snapshot", options, [])
         checked = check_snapshot(rows)
-        written = await self._in_tx(lambda tx: restore_rows(tx, self.namespace, checked))
-        if self._schema is None:
-            await self._load_schema()
+        async with self._writing():
+            if not self._ready:
+                await self._prepare(snapshot_schema(checked))
+            _warm_write_patterns()
+            written = await self._run_tx(lambda tx: restore_rows(tx, self.namespace, checked), True)
+            if self._schema is None:
+                await self._load_schema()
+            self._ready = True
         return written
 
     @_store_call
@@ -1677,6 +1753,20 @@ class SelfGraph:
                 continue
         return found
 
+    async def _lock_source(
+        self, tx: GraphPrimitives, source_id: str, guard: Callable[[GraphPrimitives], Awaitable[None]] | None
+    ) -> None:
+        """Lock a source for the rest of a transaction, then run the guard of the write.
+
+        @param tx (GraphPrimitives): the transaction.
+        @param source_id (str): the source id.
+        @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): the check, or None.
+        @return (None): nothing; what the guard raises cancels the write.
+        """
+        await _ops.lock_keys(tx, self.namespace, [source_node_id(source_id)])
+        if guard is not None:
+            await guard(tx)
+
     async def _apply_facts(
         self,
         facts: Extraction,
@@ -1699,7 +1789,9 @@ class SelfGraph:
         chunking: Chunking = "tokens",
         fingerprint: str | None = None,
         held: frozenset[str] | None = None,
+        held_facts: Sequence[HeldFact] = (),
         sizes: tuple[int, int] | None = None,
+        guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -1724,7 +1816,11 @@ class SelfGraph:
         @param fingerprint (str | None): the extraction settings that produced the facts, stored on the source version.
         @param held (frozenset[str] | None): the lowercased names an item dropped from extraction named, whose facts an
             incomplete version keeps; None keeps every fact of an incomplete version.
+        @param held_facts (Sequence[HeldFact]): the extracted facts whose quote failed the check, reported with the
+            result; what older versions stated between the same entities is not retired.
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
+        @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): run in the transaction before
+            replace_source replaces anything; what it raises cancels the write.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -1749,7 +1845,7 @@ class SelfGraph:
             created_at = now()
             _ops._require_datetime("event_time", default_event_time)
             if replace_source and source_id is not None:
-                await _ops.lock_keys(tx, ns, [source_node_id(source_id)])
+                await self._lock_source(tx, source_id, guard)
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
                 tx,
@@ -1944,7 +2040,8 @@ class SelfGraph:
                 stale = prior - produced - stated
                 if stale and not replace_source and not self._finishes_incomplete:
                     withheld = bool(stale - (await _ops._nodes_by_id(tx, ns, L_ENTITY, sorted(stale))).keys())
-                kept = await _ops.held_targets(tx, ns, stale, held) if incomplete and held is not None else set()
+                kept = await _ops.held_targets(tx, ns, stale, [held]) if incomplete and held is not None else set()
+                kept |= await _ops.restated_by_held(tx, ns, stale, held_facts)
                 if kept:
                     await _ops.record_evidence(tx, ns, kept, base_evidence, created_at)
                 retired, notes, marks = (
@@ -1963,15 +2060,18 @@ class SelfGraph:
                     )
                 )
                 found[:] = [*await _ops.recheck_value_changes(tx, ns, preferences, found), *notes]
-                if conflicts == "supersede" and caps:
+                if conflicts == "supersede" and retired:
                     relations = await _ops.restore_stated(tx, ns, source_id, retired, relations, caps, created_at)
                 if replace_source:
                     if marks:
                         await tx.upsert_nodes(ns, L_SOURCE_VERSION, marks)
                     diff = SourceDiff(kept=sorted(produced & prior), added=sorted(produced - prior), retired=retired)
 
+            left = "off" if conflicts == "off" else "warn"
             bridged = (
-                [] if resolution is None else await merge_bridges(tx, ns, resolution.bridges, active_schema, source_id)
+                []
+                if resolution is None
+                else await merge_bridges(tx, ns, resolution.bridges, active_schema, source_id, left, caps)
             )
             if source_id is not None and source_version is not None:
                 await link_version(tx, ns, source_id, source_version, fingerprint, incomplete or withheld)
@@ -2002,6 +2102,7 @@ class SelfGraph:
                         *found,
                     )
                 ],
+                held=list(held_facts),
                 merges=merges,
                 tiers=used,
                 source_diff=diff,

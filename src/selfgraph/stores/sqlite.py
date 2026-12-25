@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import math
 import os
@@ -20,9 +21,11 @@ from .._serde import L_ENTITY
 from ..errors import StoreError, TransientError, mask_uri, split_scheme, stored_data_error
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
-from ..retrieval import answer_keys
+from ..protocols import StorePlan
+from ..retrieval import answer_keys, holds_spelling
 from ._cypher import AutoCommitStore, entity_keys, require_keys
 from ._docrows import docs, edge_row, first_doc, merged_current_edge
+from ._plans import render_plan
 
 _T = TypeVar("_T")
 
@@ -89,6 +92,7 @@ _KEYS_OF = (
 _EDGES = "SELECT r.doc AS doc, r.sid AS stored_id, r.ns AS stored_ns, r.from_id AS fa, r.to_id AS tb, r.etype AS et"
 _NODES = "SELECT n.doc AS doc, n.id AS stored_id, n.ns AS stored_ns"
 _JOIN = "edges r JOIN nodes a ON a.ns = r.ns AND a.id = r.from_id JOIN nodes b ON b.ns = r.ns AND b.id = r.to_id"
+_PLAN_OPS = {"in": "{} IN (SELECT value FROM json_each({}))", "starts_with": "instr({}, {}) = 1"}
 _INDEXED = ("source_id", "target_id")
 _PROPERTY_INDEXES = tuple(
     f"CREATE INDEX IF NOT EXISTS nodes_{key} ON nodes(label, json_extract(doc, '$.{key}'))" for key in _INDEXED
@@ -110,6 +114,12 @@ def _path(key: str, what: str = "property name") -> str:
 
 def _prop(alias: str, key: str, what: str = "property name") -> str:
     return f"json_extract({alias}.doc, '{_path(key, what)}')"
+
+
+def _plan_column(alias: str, field: str) -> str:
+    """Find where a query plan field is stored. @return (str): the expression."""
+    column = {"id": "sid", "type": "etype"}.get(field) if alias == "r" else {"id": "id"}.get(field)
+    return _prop(alias, field) if column is None else f"{alias}.{column}"
 
 
 def _marks(values: list[Any]) -> str:
@@ -300,7 +310,13 @@ class SQLiteStore(AutoCommitStore):
                     ).result()
             except (OSError, sqlite3.Error) as exc:
                 worker.shutdown(wait=False)
-                raise StoreError(f"could not open SQLite database {self.path!r}", code="store_unreachable") from exc
+                reason = str(exc)
+                if isinstance(exc, OSError):
+                    failed = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+                    reason = f"cannot create directory {os.path.dirname(self.path)!r} ({failed})"
+                raise StoreError(
+                    f"could not open SQLite database {self.path!r}: {reason}", code="store_unreachable"
+                ) from exc
             self._worker = worker
         return self._worker
 
@@ -343,11 +359,11 @@ class SQLiteStore(AutoCommitStore):
                 await self._settle(undo)
             raise
 
-    def _execute(self, sql: str, params: list[Any] | tuple = ()) -> sqlite3.Cursor:
+    def _execute(self, sql: str, params: list[Any] | tuple | dict[str, Any] = ()) -> sqlite3.Cursor:
         """Run one statement, turning a SQLite failure into a StoreError.
 
         @param sql (str): the statement.
-        @param params (list[Any] | tuple): positional parameters.
+        @param params (list[Any] | tuple | dict[str, Any]): positional or named parameters.
         @return (sqlite3.Cursor): the cursor, with rowcount for a write.
         """
         self._require_open()
@@ -371,10 +387,10 @@ class SQLiteStore(AutoCommitStore):
                 ) from None
             raise StoreError(f"SQLite statement failed: {exc}") from None
 
-    def _fetch(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+    def _fetch(self, sql: str, params: list[Any] | tuple | dict[str, Any] = ()) -> list[dict]:
         return [dict(row) for row in self._execute(sql, params).fetchall()]
 
-    async def _rows(self, sql: str, params: list[Any] | tuple = ()) -> list[dict]:
+    async def _rows(self, sql: str, params: list[Any] | tuple | dict[str, Any] = ()) -> list[dict]:
         return await self._off(self._fetch, sql, params)
 
     async def _write(self, sql: str, params: list[Any] | tuple = ()) -> int:
@@ -828,6 +844,22 @@ class SQLiteStore(AutoCommitStore):
             found += docs(await self._rows(sql, [ns, L_ENTITY, ns, *batch]))
         return found
 
+    async def value_candidates(self, ns: str, spellings: list[list[str]]) -> list[dict]:
+        """Read the entities whose properties hold every spelling of some list, folding each row's text inside SQLite.
+
+        @param ns (str): namespace.
+        @param spellings (list[list[str]]): lists of folded word starts.
+        @return (list[dict]): the entities' properties.
+        """
+        held = "json_extract(n.doc, '$.properties_json')"
+        sql = f"{_NODES} FROM nodes n WHERE n.ns = ? AND n.label = ? AND {held} <> '{{}}' AND holds_spelling({held})"
+
+        def read() -> list[dict]:
+            self._sqlite(self._conn.create_function, "holds_spelling", 1, partial(holds_spelling, spellings))
+            return self._fetch(sql, [ns, L_ENTITY])
+
+        return docs(await self._off(read))
+
     async def answer_vocabulary(self, ns: str) -> dict[str, list]:
         """Read the distinct entity types, current relation types, and property keys of a namespace in SQL.
 
@@ -1141,6 +1173,16 @@ class SQLiteStore(AutoCommitStore):
         sql = f"{_EDGES} FROM {_JOIN} WHERE {' AND '.join(where)} ORDER BY {ob}, r.from_id, r.to_id, r.etype, r.seq"
         rows = await self._rows(f"{sql} LIMIT ? OFFSET ?", [*params, int(limit), int(skip)])
         return [edge_row(r) for r in rows]
+
+    async def read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]:
+        """Run a query plan. @param plan (StorePlan): it. @return (tuple[str, dict, list]): query, parameters, rows."""
+        scope = f"a.ns = $ns AND a.label = '{L_ENTITY}'"
+        if plan.relation:
+            scope = f"r.ns = $ns AND r.is_current = 1 AND a.label = '{L_ENTITY}' AND b.label = '{L_ENTITY}'"
+        where, items, tail, params = render_plan(plan, scope, _plan_column, _PLAN_OPS)
+        query = f"SELECT {items} FROM {_JOIN if plan.relation else 'nodes a'} WHERE {where} {tail}"
+        params = {"ns": ns, **{k: _jv(v) if isinstance(v, list) else v for k, v in params.items()}}
+        return query, params, await self._rows(query, params)
 
     async def child_nodes(
         self,

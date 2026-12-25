@@ -1,15 +1,25 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { inTests } from "../src/code/languages.js";
 import { available } from "../src/code/parse.js";
-import { DEFAULT_SETTINGS, type ImpactResult, NotFoundError, type SelfGraph, ValidationError } from "../src/index.js";
+import {
+  DEFAULT_SETTINGS,
+  type Entity,
+  type ImpactResult,
+  NotFoundError,
+  SelfGraph,
+  SQLiteStore,
+  ValidationError,
+} from "../src/index.js";
 import { comparePy } from "../src/internal/py.js";
 import { buildServer, callTool, close, configure } from "../src/mcp.js";
 import { buildCli, forEachStore, freshGraphs, runCli, type StoreSpec, tempDir, tempKuzu, uniqueNs } from "./helpers.js";
 
+const sqlite = process.getBuiltinModule?.("node:sqlite");
 const FIXTURE = fileURLToPath(new URL("../../tests/fixtures/code", import.meta.url));
 const CALLS = [
   ["a", "b", "CALLS"],
@@ -50,6 +60,24 @@ const CONSTRUCTED = [
     "method:svc.java:service.service",
     "class:svc.java:service",
     "class:svc.java:repo",
+  ],
+] as const;
+const INHERITED = [
+  [
+    "app.py",
+    "class Base:\n    def __init__(self):\n        self.x = 1\n\n\nclass Mid(Base):\n    pass\n\n\nclass Leaf(Mid):\n    pass\n\n\nclass Own(Base):\n    def __init__(self):\n        self.y = 2\n\n\ndef get_leaf():\n    return Leaf()\n\n\ndef get_own():\n    return Own()\n",
+  ],
+  [
+    "app.ts",
+    "class Base {\n  constructor(readonly x = 1) {}\n}\nclass Leaf extends Base {}\nclass Own extends Base {\n  y: number;\n  constructor() {\n    this.y = 2;\n  }\n}\nexport function getLeaf() {\n  return new Leaf();\n}\nexport function getOwn() {\n  return new Own();\n}\n",
+  ],
+] as const;
+const PYTHON = available("python");
+const TESTED = [
+  ["src/stats.py", "def total(xs):\n    return sum(xs)\n\n\ndef avg(xs):\n    return total(xs) / len(xs)\n"],
+  [
+    "tests/test_stats.py",
+    "from src.stats import avg, total\n\n\ndef test_avg():\n    assert avg([1]) == 1\n\n\ndef test_total():\n    assert total([1]) == 1\n",
   ],
 ] as const;
 const PASSED = [
@@ -93,6 +121,47 @@ function suite(spec: StoreSpec): void {
       ]);
       expect((await g.code.impact(ctor, { types: ["CALLS"] })).reached).toEqual([]);
     }
+  });
+
+  it.runIf(PASSED_GRAMMARS)("walks between a base constructor and the subclasses that inherit it", async () => {
+    const dir = mkdtempSync(join(CTOR_BASE, "inherited"));
+    for (const [path, text] of INHERITED) writeFileSync(join(dir, path), text);
+    const g = open();
+    await g.code.index(dir, { languages: ["python", "typescript"] });
+    const walked = (result: Pick<ImpactResult, "reached">) =>
+      result.reached.map((r) => [r.entity.id, r.distance, r.via.type]);
+    expect(walked(await g.code.impact("method:app.py:base.__init__"))).toEqual([
+      ["class:app.py:base", 1, "CONTAINS"],
+      ["class:app.py:mid", 2, "EXTENDS"],
+      ["class:app.py:leaf", 3, "EXTENDS"],
+      ["function:app.py:get_leaf", 4, "CONSTRUCTS"],
+    ]);
+    const ranges = {
+      "app.py": [
+        [1, 1],
+        [3, 3],
+      ],
+    };
+    expect(walked(await g.code.changeImpact(ranges))).toEqual([
+      ["class:app.py:mid", 1, "EXTENDS"],
+      ["class:app.py:leaf", 2, "EXTENDS"],
+      ["function:app.py:get_leaf", 3, "CONSTRUCTS"],
+    ]);
+    expect(walked(await g.code.impact("function:app.py:get_leaf", { direction: "out" }))).toEqual([
+      ["class:app.py:leaf", 1, "CONSTRUCTS"],
+      ["class:app.py:mid", 2, "EXTENDS"],
+      ["class:app.py:base", 3, "EXTENDS"],
+      ["method:app.py:base.__init__", 4, "CONTAINS"],
+    ]);
+    expect(walked(await g.code.impact("function:app.py:get_own", { direction: "out" }))).toEqual([
+      ["class:app.py:own", 1, "CONSTRUCTS"],
+      ["method:app.py:own.__init__", 2, "CONTAINS"],
+    ]);
+    expect(walked(await g.code.impact("method:app.ts:base.constructor"))).toEqual([
+      ["class:app.ts:base", 1, "CONTAINS"],
+      ["class:app.ts:leaf", 2, "EXTENDS"],
+      ["function:app.ts:getleaf", 3, "CONSTRUCTS"],
+    ]);
   });
 
   it.runIf(PASSED_GRAMMARS)("reaches callers that pass a function as a value", async () => {
@@ -164,6 +233,31 @@ function suite(spec: StoreSpec): void {
     ]);
   });
 
+  it.runIf(PYTHON)("lists the tests that reach a symbol and counts only them toward limit", async () => {
+    const dir = tempDir("sg-impact-tests-");
+    for (const [path, text] of TESTED) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text);
+    }
+    const g = open();
+    await g.code.index(dir, { languages: ["python"] });
+    const total = "function:src/stats.py:total";
+    const [direct, transitive] = ["function:tests/test_stats.py:test_total", "function:tests/test_stats.py:test_avg"];
+    const found = await g.code.impact(total, { tests: true });
+    expect(found.reached.map((r) => [r.entity.id, r.distance])).toEqual([
+      [direct, 1],
+      [transitive, 2],
+    ]);
+    expect([found.start.id, found.truncated]).toEqual([total, false]);
+    const cut = await g.code.impact(total, { tests: true, limit: 1 });
+    expect([ids(cut), cut.truncated]).toEqual([[direct], true]);
+    const changed = await g.code.changeImpact({ "src/stats.py": [[2, 2]] }, { tests: true });
+    expect([changed.changed.map((e) => e.id), changed.reached]).toEqual([[total], found.reached]);
+    const bad = g.code.impact(total, { tests: "yes" as never });
+    await expect(bad).rejects.toThrow("tests must be a boolean, got string");
+    await expect(bad).rejects.toMatchObject({ field: "tests" });
+  });
+
   it("rejects bad arguments", async () => {
     const g = await graph();
     await expect(g.code.impact("function:zed")).rejects.toBeInstanceOf(NotFoundError);
@@ -189,6 +283,62 @@ function suite(spec: StoreSpec): void {
     );
   });
 }
+
+it.skipIf(sqlite === undefined)(
+  "walks past more callers than one function call takes arguments",
+  async () => {
+    const store = new SQLiteStore(":memory:");
+    const g = new SelfGraph(store, { namespace: uniqueNs("wide") });
+    await g.insert.facts({
+      entities: [
+        { id: "function:hub", type: "Function", name: "hub" },
+        { id: "function:c", type: "Function", name: "c" },
+      ],
+      relations: [{ from_entity: "function:c", type: "CALLS", to_entity: "function:hub" }],
+    });
+    const { matchEdges, matchNodes } = store;
+    store.matchEdges = async (ns, options) => {
+      const [row] = await matchEdges.call(store, ns, { ...options, skip: 0 });
+      const { skip = 0, limit = 150_000 } = options;
+      return Array.from({ length: Math.min(limit, 150_000 - skip) }, (_, i) => ({
+        ...row!,
+        from_id: `function:c${skip + i}`,
+        props: { ...row!.props, id: `relation:${skip + i}` },
+      }));
+    };
+    store.matchNodes = async (ns, label, options) => {
+      const wanted = (options?.any_of?.id ?? []) as string[];
+      const stored = await matchNodes.call(store, ns, label, { any_of: { id: ["function:c", "function:hub"] } });
+      return wanted.map((id) => ({ ...stored.find((n) => n.id === id || n.id === "function:c")!, id }));
+    };
+    const found = await g.code.impact("function:hub", { tests: true, limit: 1, max_depth: 1 });
+    expect([found.reached, found.truncated]).toEqual([[], false]);
+    await g.close();
+  },
+  60_000,
+);
+
+it("tells test code by its path or Rust module", () => {
+  for (const [path, language, name, expected] of [
+    ["tests/helpers.py", "python", "graph", true],
+    ["app/tests.py", "python", "check", true],
+    ["pkg/stats_test.go", "go", "TestAvg", true],
+    ["web/stats.spec.ts", "typescript", "web/stats.spec.ts", true],
+    ["app/src/commonTest/kotlin/Stats.kt", "kotlin", "Stats.avg", true],
+    ["App.Tests/Stats.cs", "c_sharp", "Stats.Avg", true],
+    ["src/ATest.java", "java", "ATest.works", true],
+    ["spec/stats_spec.rb", "ruby", "avg", true],
+    ["src/lib.rs", "rust", "tests.adds", true],
+    ["src/lib.rs", "rust", "latest.adds", false],
+    ["src/lib.py", "python", "tests.adds", false],
+    ["src/latest.py", "python", "avg", false],
+    ["src/Contest.java", "java", "Contest.run", false],
+    ["api/openapi_spec.py", "python", "load", false],
+  ] as const) {
+    const entity = { name, properties: { path, language } } as unknown as Entity;
+    expect([path, name, inTests(entity)]).toEqual([path, name, expected]);
+  }
+});
 
 describe("code impact from the CLI and MCP", () => {
   beforeAll(buildCli);

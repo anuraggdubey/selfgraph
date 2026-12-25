@@ -112,8 +112,9 @@ still applies. An id without a non-empty prefix and slug is rejected.
 A derived entity id slugs both the type and name:
 
 - format characters dropped from the name, such as zero-width spaces, the BOM,
-  and the Mongolian free variation selectors U+180B to U+180F, so `Alice` with
-  an invisible character inside still gets `person:alice`;
+  the Mongolian free variation selectors U+180B to U+180F, the Hangul fillers,
+  and the combining grapheme joiner, so `Alice` with an invisible character
+  inside still gets `person:alice`;
 - the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
   gives `i` and a combining dot that can land out of order;
 - the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
@@ -246,11 +247,12 @@ raises `ValidationError`.
 | `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
 
-Aliases are cleaned like names (trimmed, NFC-normalized) before they are stored
-or compared, so `" Other"` is stored as `Other`. `remove_aliases` is cleaned the
-same way. Inserts, `create`, and `update` silently drop a blank alias, or one
-equal to the entity's name ignoring case. That includes a rename to one of its
-aliases.
+Aliases are cleaned like names (trimmed, NFC-normalized, and without invisible
+characters that never change how a name reads, such as zero-width spaces, soft
+hyphens, and the Hangul filler U+3164) before they are stored or compared, so
+`" Other"` is stored as `Other`. `remove_aliases` is cleaned the same way.
+Inserts, `create`, and `update` silently drop a blank alias, or one equal to the
+entity's name ignoring case. That includes a rename to one of its aliases.
 
 ### Changing an entity's type
 
@@ -307,6 +309,7 @@ relation removed with an entity, and `maintenance.prune`.
   displaces it, so they never name a deleted relation.
 - A retirement by the [LLM judge](schema.md#llm-judged-contradictions) or by
   [`replace_source`](inserting.md#replacing-a-source) is left as it is.
+  `sources.retire` and `sources.erase` do bring back what the judge retired.
 - The deleted relation loses every version, so no `known_at` read shows it.
   Other relations keep their older versions, so a `known_at` read from before
   the delete still shows a restored relation retired. If B superseded A and B is
@@ -557,13 +560,17 @@ await graph.decisions.create(
 ## Sources
 
 Every `source_id` an insert or a sync wrote is a source. `graph.sources` lists
-them, reads one, retires one, and erases one, whether it came in as text, as
-facts, or as a synced file.
+them, reads one, checks its quotes against its current text, retires one, and
+erases one, whether it came in as text, as facts, or as a synced file.
 
 ```python
 page = await graph.sources.list(limit=50)
 crm = await graph.sources.get("crm-export-2024")
 print(crm.source_version, crm.entities, crm.relations)
+
+check = await graph.sources.check_quotes("crm-export-2024", "Ann now advises Globex.")
+for drift in check.drifted:
+    print(drift.relation_id, drift.status, drift.evidence.quote)
 
 result = await graph.sources.retire("crm-export-2024")
 print(result.source_diff.retired, result.warnings)
@@ -579,6 +586,25 @@ await graph.sources.erase("crm-export-2024")
   `retired_at`, and how many `entities`, `relations`, `preferences`, and
   `decisions` its current versions back.
 - `get` returns `None` for a source the namespace never stored.
+- `check_quotes` compares the evidence quotes stored for a source with the text
+  you pass and writes nothing. It returns a `QuoteCheck` with `intact`, the
+  number of quotes still in place, and `drifted`, one `QuoteDrift` per quote
+  that is not, each with its `relation_id`, `status`, and stored `evidence`:
+
+  | `status` | Meaning |
+  |----------|---------|
+  | `moved` | The text holds the quote once, at another place, given in `start_offset` and `end_offset`. |
+  | `ambiguous` | The text holds the quote more than once, and not where it was. |
+  | `changed` | The text no longer holds the quote, and its old place now reads something else. |
+  | `gone` | The text no longer holds the quote, and it ends before the old place, or none was stored. |
+
+  Quotes match as `insert.text` matches them, ignoring case and runs of
+  whitespace, and the text is masked by the graph's `redact` or the call's own.
+  A quote stored without offsets is intact when the text holds it once. Only
+  quotes that back a current relation from a current version of the source, or
+  that were added by hand, are checked, so run it before you insert the new
+  text. Evidence with no quote is not counted. An unknown `source_id` that no
+  evidence cites raises `NotFoundError`.
 - `retire` does what `insert.sync` does for a removed file (see
   [Replacing a source](inserting.md#replacing-a-source)): a relation or
   preference only this source states is retired, a decision is marked reversed,
@@ -594,7 +620,8 @@ await graph.sources.erase("crm-export-2024")
   versions, and every entity whose evidence all comes from it and that no kept
   relation, preference, or decision references. A decision that uses a deleted
   relation as a step goes with it, as in `relations.delete`, and is listed in
-  `erased`. A relation that a deleted one had superseded under `max_count`
+  `erased`. A relation that a deleted one had superseded under `max_count`, or
+  that the [LLM judge](schema.md#llm-judged-contradictions) retired for it,
   comes back from its own start, as in `relations.delete`, and counts in
   `restored_relations`. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,
@@ -618,9 +645,11 @@ await graph.sources.erase("crm-export-2024")
   but without their properties. On SQLite the erased text also leaves the
   database file once the graph is closed; see [backends](backends.md).
 - TypeScript takes the same calls: `graph.sources.list({ limit })`,
-  `graph.sources.get(id)`, `graph.sources.retire(id, { at })`, and
+  `graph.sources.get(id)`, `graph.sources.checkQuotes(id, text, { redact })`,
+  `graph.sources.retire(id, { at })`, and
   `graph.sources.erase(id, { dry_run })`.
-- The CLI has `selfgraph source list`, `source get ID`, `source retire ID`, and
+- The CLI has `selfgraph source list`, `source get ID`, `source check ID FILE`
+  (`-` reads the text from stdin), `source retire ID`, and
   `source erase ID --yes` ([CLI](cli.md#commands)). The MCP server has
   `list_sources`, `get_source`, and `forget_source` ([MCP](mcp.md#tools)).
 

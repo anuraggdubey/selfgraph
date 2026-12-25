@@ -134,8 +134,8 @@ class SameEntity(BaseModel):
 _SameEntity = SameEntity
 
 
-def jaro_winkler(a: str, b: str) -> float:
-    """Score two strings by Jaro-Winkler similarity over code points, with the prefix bonus capped at four.
+def _jaro(a: str, b: str) -> float:
+    """Score two strings by Jaro similarity over code points.
 
     @param a (str): the first string.
     @param b (str): the second string.
@@ -167,7 +167,17 @@ def jaro_winkler(a: str, b: str) -> float:
             if a[i] != b[j]:
                 transposed += 1
             j += 1
-    jaro = (matches / la + matches / lb + (matches - transposed / 2) / matches) / 3
+    return (matches / la + matches / lb + (matches - transposed / 2) / matches) / 3
+
+
+def jaro_winkler(a: str, b: str) -> float:
+    """Score two strings by Jaro-Winkler similarity over code points, with the prefix bonus capped at four.
+
+    @param a (str): the first string.
+    @param b (str): the second string.
+    @return (float): the similarity in [0, 1].
+    """
+    jaro = _jaro(a, b)
     prefix = 0
     for x, y in zip(a[:_PREFIX_LIMIT], b[:_PREFIX_LIMIT], strict=False):
         if x != y:
@@ -205,7 +215,8 @@ def _surface(name: str) -> _Surface:
     @return (_Surface): the stripped folded form, the count of each of its code points, each code point with its
         occurrence number, and the casefolded content tokens with + and # spelled out as words.
     """
-    folded = _fold(name.strip())
+    name = _ids.clean_name(name)
+    folded = _fold(name)
     counts = Counter(folded)
     held = frozenset((char, nth) for char, n in counts.items() for nth in range(1, n + 1))
     return folded, counts, held, frozenset(_name_tokens(_ids._spell_symbols(name)))
@@ -234,7 +245,7 @@ def _name_words(name: str) -> tuple[str, ...]:
     @param name (str): the entity name.
     @return (tuple[str, ...]): the folded letter and digit runs, in order.
     """
-    return tuple(_ids._word_runs(_ids._spell_symbols(_fold(name.strip()))))
+    return tuple(_ids._word_runs(_ids._spell_symbols(_fold(_ids.clean_name(name)))))
 
 
 def _words(name: str) -> list[str]:
@@ -294,7 +305,23 @@ def _type_key(etype: str) -> str:
     return _ops.entity_type_key(etype)
 
 
-def _covered(words: list[str], others: list[str], threshold: float) -> bool:
+def _misspelled(a: str, b: str, threshold: float) -> bool:
+    """Report whether two folded words are close enough to be one word misspelled, not two words that start alike.
+
+    @param a (str): the first word.
+    @param b (str): the second word.
+    @param threshold (float): the similarity to reach.
+    @return (bool): True when Jaro similarity reaches the threshold, or Jaro-Winkler does and at most one letter in six
+        of the longer word, or one letter of a shorter word, has no match in the other.
+    """
+    if _jaro(a, b) >= threshold:
+        return True
+    longest = max(len(a), len(b))
+    unmatched = longest - (Counter(a) & Counter(b)).total()
+    return unmatched <= max(1, longest // 6) and jaro_winkler(a, b) >= threshold
+
+
+def _covered(words: list[str], others: list[str], threshold: float, strict: bool) -> bool:
     """Report whether every word has a counterpart among the other name's words.
 
     A counterpart is a word one of the two starts with (an initial or a short form) or one whose Jaro-Winkler
@@ -303,14 +330,14 @@ def _covered(words: list[str], others: list[str], threshold: float) -> bool:
     @param words (list[str]): the folded words that need a counterpart.
     @param others (list[str]): the other name's folded words.
     @param threshold (float): the per-word similarity a counterpart needs.
+    @param strict (bool): also require a similar word to pass _misspelled.
     @return (bool): True when every word has a counterpart.
     """
-    return all(
-        any(w.startswith(o) or o.startswith(w) or jaro_winkler(w, o) >= threshold for o in others) for w in words
-    )
+    alike = _misspelled if strict else lambda w, o, floor: jaro_winkler(w, o) >= floor
+    return all(any(w.startswith(o) or o.startswith(w) or alike(w, o, threshold) for o in others) for w in words)
 
 
-def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> bool:
+def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD, strict: bool = False) -> bool:
     """Report whether two similar names carry different distinguishing tokens, so they must not merge by similarity.
 
     Names differ when their digit runs, each with the letters right after it, differ as multisets (Employee1 and
@@ -320,11 +347,13 @@ def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> boo
     Model B, CompanyA and CompanyB), or when both have several words and a word of the shorter name (of either, at
     equal length) has no counterpart in the other: no word that starts with it or that it starts with, and none within
     the threshold by Jaro-Winkler. So Katherine Zorkfuzzy and Katherine Zorkdefault differ, while Jon Smithers and
-    Jonathan Smithers do not.
+    Jonathan Smithers do not. A strict check, for a merge no LLM confirms, also tells apart one-word names and words
+    that only start alike, so Austria and Australia differ while Microsoft and Microsft do not.
 
     @param a (str): the first name.
     @param b (str): the second name.
     @param threshold (float): the per-word Jaro-Winkler similarity that counts as the same word.
+    @param strict (bool): also require similar words to pass _misspelled.
     @return (bool): True when a similarity or LLM merge between the names is not allowed.
     """
     words_a, words_b = _words(a), _words(b)
@@ -332,10 +361,12 @@ def distinct_names(a: str, b: str, threshold: float = _DEFAULT_THRESHOLD) -> boo
     digits_b, letters_b, suffixes_b = _distinguishers(b)
     if digits_a != digits_b or suffixes_a != suffixes_b or (letters_a and letters_b and letters_a != letters_b):
         return True
+    if len(words_a) == len(words_b) == 1:
+        return strict and not _misspelled(words_a[0], words_b[0], threshold)
     if len(words_a) < 2 or len(words_b) < 2:
         return False
-    return (len(words_a) <= len(words_b) and not _covered(words_a, words_b, threshold)) or (
-        len(words_b) <= len(words_a) and not _covered(words_b, words_a, threshold)
+    return (len(words_a) <= len(words_b) and not _covered(words_a, words_b, threshold, strict)) or (
+        len(words_b) <= len(words_a) and not _covered(words_b, words_a, threshold, strict)
     )
 
 
@@ -348,7 +379,7 @@ def _folded_forms(name: str, aliases: tuple[str, ...], collapse: bool = True) ->
     @param collapse (bool): collapse internal whitespace for resolution, or preserve it for lookups.
     @return (frozenset[str]): the stripped, folded forms.
     """
-    return frozenset(_fold(" ".join(f.split()) if collapse else f.strip()) for f in (name, *aliases))
+    return frozenset(_fold(" ".join(f.split()) if collapse else f) for f in map(_ids.clean_name, (name, *aliases)))
 
 
 def _mergeable_alias(alias: str) -> bool:
@@ -357,7 +388,7 @@ def _mergeable_alias(alias: str) -> bool:
     An alias that starts with a determiner or is written all in lowercase is kept on the entity for display and
     lookups, but does not trigger an alias or fuzzy merge by itself.
 
-    @param alias (str): the raw alias.
+    @param alias (str): the cleaned alias.
     @return (bool): True when the alias may participate in default resolution.
     """
     parts = alias.split()
@@ -371,9 +402,9 @@ def _mergeable_aliases(aliases: Sequence[str]) -> tuple[str, ...]:
     """Filter aliases to those allowed to trigger a default-resolver merge.
 
     @param aliases (Sequence[str]): the entity's aliases.
-    @return (tuple[str, ...]): the mergeable aliases, in order.
+    @return (tuple[str, ...]): the mergeable aliases, cleaned, in order.
     """
-    return tuple(a for a in aliases if _mergeable_alias(a))
+    return tuple(a for a in map(_ids.clean_name, aliases) if _mergeable_alias(a))
 
 
 def _forms(ent: EntityInput | Entity) -> frozenset[str]:
@@ -588,7 +619,7 @@ class DefaultResolver:
                     sim > best
                     and sim >= self.threshold
                     and mine[0] != surface[0]
-                    and not distinct_names(a, b, self.threshold)
+                    and not distinct_names(a, b, self.threshold, True)
                     and not (i and _generic_alias(a, pair))
                     and not (j and _generic_alias(b, pair))
                 ):
@@ -644,7 +675,7 @@ def _lookup_score(name: str, form: str, plain: str, ent: Entity, fuzzy: bool) ->
         return _ALIAS_CONFIDENCE, "name"
     if plain in {_plain(f) for f in forms}:
         return _ALIAS_CONFIDENCE, "alias"
-    if fuzzy and not distinct_names(name, ent.name):
+    if fuzzy and not distinct_names(name, ent.name, _DEFAULT_THRESHOLD, True):
         similarity = name_similarity(name, ent.name)
         if similarity >= _DEFAULT_THRESHOLD:
             return similarity, "similarity"
@@ -2149,7 +2180,8 @@ async def merge_entities(
     @param schema (Schema | None): the active schema, for type compatibility.
     @param decision (tuple[float, str]): the confidence and reason the merge record keeps.
     @param source_id (str | None): the insert that made the merge, which its record and warnings name.
-    @param contradiction (str): whether to settle contradictions on moved facts.
+    @param contradiction (str): "supersede" settles contradictions on moved facts, "warn" keeps both and reports them,
+        and "off" skips the check.
     @param caps (Mapping[str, RelationCap] | None): the schema's relation limits.
     @return (InsertResult): the survivor, what moved onto it, the merge record, and its warnings.
     """
@@ -2302,21 +2334,33 @@ async def merge_entities(
     for pid in sorted(prefs):
         if moved[pid] == pid:
             await runner.delete_edges(ns, pid)
+    settle = contradiction == "supersede"
     settlement_warnings: list[InsertWarning] = []
+    kept = {_rid_of(rel) for rel in rewritten.relations} | {str(rw.original["id"]) for rw, _ in retired}
+    left = [rid for rid in rids if rid not in kept]
+    begun = [rw for rw in records[0].rewrites if rw.kind == "relation" and records[0].created_at >= absorbed.created_at]
+    versions = await _ops._relation_versions(runner, ns, _ops._dedup_list(rw.id for rw in begun if rw.existed))
+    since = to_iso(records[0].created_at)
+    before = {rid: [e for e in found if e["props"]["created_at"] < since] for rid, found in versions.items()}
+    was_current = {
+        rid for rid, old in before.items() if old and not max(old, key=_ops._revision)["props"].get("invalidated_at")
+    }
+    fresh = {_rid_of(RelationInput.model_validate(rw.original)) for rw in begun if rw.id not in was_current}
     relations = await _ops.upsert_relations(
         runner,
         ns,
         items,
         default_event_time=None,
         created_at=at,
-        contradiction=contradiction,
-        caps=caps,
+        contradiction="supersede" if settle else "off",
+        caps=caps if settle else None,
         warnings=settlement_warnings,
         via=[
             [_ops.moved_via(row, resolution.statements(rel)) for row in raw[rid]]
             for rid, (rel, _) in zip(raw, items, strict=True)
         ],
         values=[[_ops.evidence_values(row) for row in raw[rid]] for rid in raw],
+        replaces={rid: None if rid in fresh else live_ids.get(rid) for rid in left},
     )
     preferences = await _ops.upsert_preferences(
         runner,
@@ -2330,7 +2374,7 @@ async def merge_entities(
     renamed = {**{rid: _rid_of(rel) for rid, (rel, _) in zip(evidence, items, strict=True)}, **moved}
     ended = [*(r for r in current if not r.is_current), *(p for p in prefs.values() if not p.is_current)]
     await _ops.retire_moved(runner, ns, ended, renamed, at)
-    if contradiction == "supersede":
+    if settle:
         for pref in preferences:
             current_pref = await _ops.get_preference(runner, ns, pref.id)
             if current_pref is not None:
@@ -2358,14 +2402,13 @@ async def merge_entities(
     for pid in sorted(prefs):
         if moved[pid] != pid:
             await runner.delete_edges(ns, pid)
-    kept = {_rid_of(rel) for rel in rewritten.relations} | {str(rw.original["id"]) for rw, _ in retired}
-    for rid in (rid for rid in rids if rid not in kept):
+    for rid in left:
         await _ops._delete_evidence(runner, ns, rid)
         await runner.delete_edges(ns, rid)
     await runner.delete_nodes(ns, L_PROFILE, [profile])
     await _ops._delete_evidence(runner, ns, absorbed_id)
     await _ops.delete_entity_nodes(runner, ns, [absorbed_id])
-    return InsertResult(
+    result = InsertResult(
         created_at=at,
         entities=[entity],
         relations=_ops.unique_by_id(relations),
@@ -2373,11 +2416,40 @@ async def merge_entities(
         decisions=decisions,
         warnings=[
             *merge_warnings(records),
-            *settlement_warnings,
-            *(w.model_copy(update={"source_id": source_id}) for w in resolution.warnings),
+            *(w.model_copy(update={"source_id": source_id}) for w in (*settlement_warnings, *resolution.warnings)),
         ],
         merges=records,
     )
+    if contradiction == "warn":
+        await _warn_conflicts(runner, ns, [result], source_id, caps)
+    return result
+
+
+async def _warn_conflicts(
+    runner: GraphPrimitives,
+    ns: str,
+    results: Sequence[InsertResult],
+    source_id: str | None,
+    caps: Mapping[str, _ops.RelationCap] | None,
+) -> None:
+    """Add to the last of some merges a warning for each conflict the facts they moved are left in once all are done.
+
+    @param runner (GraphPrimitives): graph runner.
+    @param ns (str): namespace.
+    @param results (Sequence[InsertResult]): what each merge returned, in order.
+    @param source_id (str | None): the insert that made the merges, which the warnings name.
+    @param caps (Mapping[str, RelationCap] | None): the schema's relation limits.
+    @return (None): nothing.
+    """
+    relations = _ops.unique_by_id(r for res in results for r in res.relations if r.created_at == res.created_at)
+    preferences = _ops.unique_by_id(
+        p
+        for res in results
+        for p in res.preferences
+        if p.created_at == res.created_at and res.merges[0].survivor_id in (p.subject_entity, p.value_entity)
+    )
+    for warning in await _ops.moved_conflicts(runner, ns, relations, preferences, caps):
+        results[-1].warnings.append(warning.model_copy(update={"source_id": source_id}))
 
 
 async def _retired_moves(
@@ -2997,6 +3069,8 @@ async def merge_bridges(
     bridges: Sequence[tuple[str, str, str, float, str]],
     schema: Schema | None,
     source_id: str | None,
+    contradiction: str = "off",
+    caps: Mapping[str, _ops.RelationCap] | None = None,
 ) -> list[InsertResult]:
     """Merge the entities a fuzzy candidate also matched into its target, so clusters do not depend on insert order.
 
@@ -3009,6 +3083,8 @@ async def merge_bridges(
         matched, and that match's confidence and reason.
     @param schema (Schema | None): the active schema, for type compatibility.
     @param source_id (str | None): the inserted source, if any.
+    @param contradiction (str): "warn" reports the contradictions the merges leave, "off" skips the check.
+    @param caps (Mapping[str, RelationCap] | None): the schema's relation limits.
     @return (list[InsertResult]): one result per merge made.
     """
     parent: dict[str, str] = {}
@@ -3031,6 +3107,8 @@ async def merge_bridges(
                 raise
             continue
         parent[absorbed] = survivor
+    if contradiction == "warn" and results:
+        await _warn_conflicts(runner, ns, results, source_id, caps)
     return results
 
 

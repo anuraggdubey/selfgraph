@@ -44,6 +44,18 @@ const CAMEL_KEYS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Require a JSON object.
+ *
+ * @param value (unknown): the value.
+ * @param where (string): its location, for the error message.
+ * @return (Obj): the value unchanged.
+ */
+export function object(value: unknown, where: string): Obj {
+  if (!isPlainObject(value)) throw new ValidationError(`${where} must be an object, got ${typeName(value)}`);
+  return value;
+}
+
+/**
  * Require a JSON object, reading each camelCase key as its snake_case form; the snake_case key wins a clash.
  *
  * @param value (unknown): the value.
@@ -51,10 +63,10 @@ const CAMEL_KEYS: Readonly<Record<string, string>> = {
  * @return (Obj): the value with snake_case keys.
  */
 function mapping(value: unknown, where: string): Obj {
-  if (!isPlainObject(value)) throw new ValidationError(`${where} must be an object, got ${typeName(value)}`);
+  const entries = Object.entries(object(value, where));
   const out: Obj = {};
-  for (const [key, item] of Object.entries(value)) if (Object.hasOwn(CAMEL_KEYS, key)) out[CAMEL_KEYS[key]!] = item;
-  for (const [key, item] of Object.entries(value)) if (!Object.hasOwn(CAMEL_KEYS, key)) out[key] = item;
+  for (const [key, item] of entries) if (Object.hasOwn(CAMEL_KEYS, key)) out[CAMEL_KEYS[key]!] = item;
+  for (const [key, item] of entries) if (!Object.hasOwn(CAMEL_KEYS, key)) out[key] = item;
   return out;
 }
 
@@ -66,7 +78,7 @@ function mapping(value: unknown, where: string): Obj {
  * @param where (string): the object's location, for the error message.
  * @return (unknown[]): the items, empty when the key is absent or null.
  */
-function items(data: Obj, key: string, where: string): unknown[] {
+export function items(data: Obj, key: string, where: string): unknown[] {
   const value = data[key];
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value))
@@ -81,7 +93,7 @@ function items(data: Obj, key: string, where: string): unknown[] {
  * @param where (string): its location, for the error message.
  * @return (string): the string.
  */
-function text(value: unknown, where: string): string {
+export function text(value: unknown, where: string): string {
   if (typeof value !== "string" || !pyStrip(value)) {
     throw new ValidationError(`${where} must be a non-empty string, got ${pyRepr(value ?? null)}`);
   }
@@ -286,7 +298,7 @@ function existence(properties: Spec[], scope: "node_type" | "relationship_type",
 /**
  * Render a schema as a Neo4j graph schema JSON object, the format neo4j-graphrag reads.
  *
- * Required properties become EXISTENCE constraints and endpoint types become every source and target pattern. Fields with no Neo4j counterpart (name, version, parent, cardinality, json types, one-sided endpoints) are listed in one warning on stderr.
+ * Required properties become EXISTENCE constraints and endpoint types become every source and target pattern. Fields with no Neo4j counterpart (name, version, parent, cardinality, value rules, json types, one-sided endpoints) are listed in one warning on stderr.
  *
  * @param raw (Schema | ParsedSchema): the schema, parsed here; an invalid one throws ValidationError.
  * @return (Obj): node_types, relationship_types, patterns, and constraints.
@@ -301,6 +313,12 @@ export function toNeo4jOntology(raw: Schema | ParsedSchema): Obj {
   const constraints: Obj[] = [];
   const jsonTyped = (label: string, properties: Spec[]) =>
     properties.filter((p) => p.type === "json").map((p) => `${label}.${p.name} json type (exported as STRING)`);
+  const ruled = (label: string, properties: Spec[]) =>
+    properties.flatMap((p) =>
+      (["enum", "minimum", "maximum", "pattern"] as const)
+        .filter((rule) => p[rule] !== undefined)
+        .map((rule) => `${label}.${p.name} ${rule}`),
+    );
   const lostFields = (
     label: string,
     spec: { synonyms: string[]; certified: boolean; mappings?: unknown[]; definitions?: unknown[] },
@@ -319,7 +337,7 @@ export function toNeo4jOntology(raw: Schema | ParsedSchema): Obj {
     nodes.push(exportType(e.name, e.description, e.aliases, e.properties));
     constraints.push(...existence(e.properties, "node_type", e.name));
     if (e.parent != null) dropped.push(`${e.name}.parent`);
-    dropped.push(...jsonTyped(e.name, e.properties));
+    dropped.push(...jsonTyped(e.name, e.properties), ...ruled(e.name, e.properties));
     lostFields(e.name, e);
   }
   for (const r of schema.relations) {
@@ -332,7 +350,7 @@ export function toNeo4jOntology(raw: Schema | ParsedSchema): Obj {
     for (const side of ["from", "to"] as const) {
       if (r[side].min_count != null || r[side].max_count != null) dropped.push(`${r.type}.${side} cardinality`);
     }
-    dropped.push(...jsonTyped(r.type, r.properties));
+    dropped.push(...jsonTyped(r.type, r.properties), ...ruled(r.type, r.properties));
     lostFields(r.type, r);
   }
   if (dropped.length) log(`neo4j ontology: no Neo4j counterpart for: ${dropped.join(", ")}`);

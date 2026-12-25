@@ -25,6 +25,7 @@ import {
   ExtractionInstructions,
   ExtractionPrompts,
   type FactsInput,
+  type HeldFact,
   type InsertResult,
   type InsertWarning,
   insertWarning,
@@ -308,6 +309,7 @@ function unchanged(sourceId: string, version: string, diff: SourceDiff | null): 
     preferences: [],
     decisions: [],
     warnings: [{ ...insertWarning("source_unchanged", message), source_id: sourceId }],
+    held: [],
     merges: [],
     tiers: {},
     source_diff: diff,
@@ -399,6 +401,7 @@ export interface Provenance {
   chunking?: Chunking;
   fingerprint?: string | null;
   held?: Set<string> | null;
+  held_facts?: HeldFact[];
   sizes?: [number, number] | null;
 }
 
@@ -426,6 +429,7 @@ async function finishSourceReplacement(
     created_at: Date;
     incomplete: boolean;
     held: ReadonlySet<string> | null;
+    held_facts: readonly HeldFact[];
     restates: boolean;
     was_current: boolean;
     conflicts: string;
@@ -439,7 +443,8 @@ async function finishSourceReplacement(
     stale.length > 0 && !args.replace && !args.finishes ? await ops.nodesById(tx, ns, L_ENTITY, stale) : null;
   const withheld = entities !== null && stale.some((id) => !entities.has(id));
   const kept =
-    args.incomplete && args.held !== null ? await ops.heldTargets(tx, ns, stale, args.held) : new Set<string>();
+    args.incomplete && args.held !== null ? await ops.heldTargets(tx, ns, stale, [args.held]) : new Set<string>();
+  for (const id of await ops.restatedByHeld(tx, ns, stale, args.held_facts)) kept.add(id);
   if (kept.size) await ops.recordEvidence(tx, ns, kept, args.base_evidence, args.created_at);
   const [retired, notes, marks] =
     withheld || (args.incomplete && args.held === null)
@@ -456,7 +461,7 @@ async function finishSourceReplacement(
           args.was_current,
         );
   const relations =
-    args.conflicts === "supersede" && args.caps?.size
+    args.conflicts === "supersede" && retired.length
       ? await ops.restoreStated(tx, ns, args.source_id, retired, args.relations, args.caps, args.created_at)
       : args.relations;
   if (args.replace && marks.length) await tx.upsertNodes(ns, L_SOURCE_VERSION, marks);
@@ -533,7 +538,7 @@ export class Insert {
    * Validate and write facts, with optional source provenance, in one store transaction.
    *
    * @param facts (ParsedExtraction): the parsed facts.
-   * @param source (Provenance): the source and provenance fields, the warnings to report, restated, set by a writer that restates the whole source so when the text's version is already stored replace_source retires what it no longer yields, and held, the lowercased names an item dropped from extraction named, whose facts an incomplete version keeps (null keeps every fact of an incomplete version).
+   * @param source (Provenance): the source and provenance fields, the warnings to report, restated, set by a writer that restates the whole source so when the text's version is already stored replace_source retires what it no longer yields, and held, the lowercased names an item dropped from extraction named, whose facts an incomplete version keeps (null keeps every fact of an incomplete version), and held_facts, the extracted facts whose quote failed the check, reported with the result; what older versions stated between the same entities is not retired.
    * @param schema (ParsedSchema | null): the per-call schema, or null for the graph's.
    * @param schemaMode (SchemaMode | null): the per-call schema mode, or null for the graph's.
    * @param resolver (EntityResolver | ResolverMode | null): the per-call entity resolver, or null for the graph's.
@@ -541,6 +546,7 @@ export class Insert {
    * @param extracted (boolean): the facts came from extraction, so strict mode drops what is off schema instead of throwing.
    * @param extraction (string | null): the extraction tier that ran, named in the result's tiers, or null when nothing was extracted.
    * @param placeholders (boolean): store a placeholder for each entity reference the graph does not hold yet.
+   * @param guard ((tx: GraphPrimitives) => Promise<void>): run in the transaction before replace_source replaces anything; what it throws cancels the write.
    * @return (InsertResult): the insert result.
    */
   async apply(
@@ -553,6 +559,7 @@ export class Insert {
     extracted = false,
     extraction: string | null = null,
     placeholders = false,
+    guard?: (tx: GraphPrimitives) => Promise<void>,
   ): Promise<InsertResult> {
     await this.graph.ensureReady();
     const activeSchema = schema ?? this.graph.schema;
@@ -572,6 +579,7 @@ export class Insert {
       const createdAt = now();
       if (source.replace_source && source.source_id !== null) {
         await ops.lockKeys(tx, ns, [ids.sourceNodeId(source.source_id)]);
+        await guard?.(tx);
       }
       const missing: string[] | undefined = placeholders ? [] : undefined;
       const canonical = await ops.validateFacts(
@@ -750,6 +758,7 @@ export class Insert {
           created_at: createdAt,
           incomplete,
           held: source.held ?? null,
+          held_facts: source.held_facts ?? [],
           restates: restates || completes,
           was_current: had.includes(sourceVersion),
           conflicts,
@@ -758,8 +767,9 @@ export class Insert {
         if (source.replace_source) diff = restatedDiff;
         found.splice(0, found.length, ...(await ops.recheckValueChanges(tx, ns, preferences, found)), ...notes);
       }
-      const bridged =
-        resolution === null ? [] : await mergeBridges(tx, ns, resolution.bridges ?? [], activeSchema, source.source_id);
+      const left = conflicts === "off" ? "off" : "warn";
+      const bridges = resolution?.bridges ?? [];
+      const bridged = await mergeBridges(tx, ns, bridges, activeSchema, source.source_id, left, caps);
       if (source.source_id !== null && sourceVersion !== null) {
         await linkVersion(tx, ns, source.source_id, sourceVersion, source.fingerprint ?? null, incomplete || withheld);
       }
@@ -779,6 +789,7 @@ export class Insert {
           ...(resolution?.warnings ?? []),
           ...found,
         ].map((w) => (w.source_id == null ? { ...w, source_id: source.source_id } : w)),
+        held: [...(source.held_facts ?? [])],
         merges,
         tiers: used,
         source_diff: diff,
@@ -794,13 +805,13 @@ export class Insert {
    *
    * @param text (string): the text.
    * @param sourceId (string): the source the text is recorded under.
-   * @return ([ParsedExtraction, InsertWarning[]] | null): the facts and the extraction warnings, or null when the graph has no LLM extraction.
+   * @return ([ParsedExtraction, InsertWarning[], HeldFact[]] | null): the facts, the extraction warnings, and the facts held for their quote, or null when the graph has no LLM extraction.
    */
-  async llmFacts(text: string, sourceId: string): Promise<[ParsedExtraction, InsertWarning[]] | null> {
+  async llmFacts(text: string, sourceId: string): Promise<[ParsedExtraction, InsertWarning[], HeldFact[]] | null> {
     const extractor = this.extractorFor(null, null, null, sourceId, "tokens");
     if (!(extractor instanceof LLMExtractor)) return null;
     const facts = await this.runExtractor(extractor, { text, media_type: "text/plain", metadata: {} });
-    return [facts, extractor.popWarnings()];
+    return [facts, extractor.popWarnings(), extractor.heldFacts];
   }
 
   private async runExtractor(extractor: Extractor, document: ParsedDocument): Promise<ParsedExtraction> {
@@ -1086,6 +1097,7 @@ export class Insert {
         chunking,
         fingerprint: settings,
         held: extractor instanceof LLMExtractor ? extractor.held : null,
+        held_facts: extractor instanceof LLMExtractor ? extractor.heldFacts : [],
         sizes,
       },
       activeSchema,

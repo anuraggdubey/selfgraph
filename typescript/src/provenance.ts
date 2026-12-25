@@ -1,7 +1,7 @@
 import { type Chunking, chunkBy, loadTokenizer } from "./chunking.js";
 import * as ids from "./ids.js";
 import { casefold } from "./internal/casefold.js";
-import { PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr } from "./internal/py.js";
+import { cpLen, PY_WS_CLASS, pyJsonDumps, pyRepr, pyStr, pyStrip } from "./internal/py.js";
 import { toIso } from "./internal/time.js";
 import { childEdgeId, L_CHUNK, L_SOURCE, L_SOURCE_VERSION, R_HAS_CHUNK, R_HAS_VERSION } from "./labels.js";
 import {
@@ -11,10 +11,14 @@ import {
   type JsonObject,
   type ParsedEvidenceInput,
   type ParsedExtraction,
+  type QuoteAlignment,
+  type QuoteCheck,
+  type QuoteDrift,
 } from "./models.js";
 import { requireCleanEvidence } from "./ops.js";
 import type { GraphPrimitives, NodeRow } from "./protocols.js";
 import { evidenceOf } from "./serde.js";
+import { isUnstorable } from "./validate.js";
 
 /**
  * Serialize an insert's event_time and metadata the way a new source version stores them.
@@ -170,6 +174,29 @@ function folded(text: string): [string, number[]] {
 }
 
 /**
+ * Yield every place a folded text holds a quote, ignoring case and runs of whitespace.
+ *
+ * @param text (string): the folded text.
+ * @param at (number[]): the source offset of each folded UTF-16 unit.
+ * @param quote (string): the quote as given.
+ * @return (Generator<[number, number]>): the start and end code-point offsets in the source text, in order.
+ */
+function* quoteSpots(text: string, at: number[], quote: string): Generator<[number, number]> {
+  const wanted = foldedQuote(quote);
+  let pos = wanted ? text.indexOf(wanted) : -1;
+  while (pos >= 0) {
+    const stop = pos + wanted.length;
+    if ((pos === 0 || at[pos - 1] !== at[pos]) && (stop === at.length || at[stop] !== at[stop - 1])) {
+      yield [at[pos]!, at[stop - 1]! + 1];
+    }
+    pos = text.indexOf(wanted, pos + 1);
+  }
+}
+
+/** Fold a quote and drop the whitespace around it. */
+const foldedQuote = (quote: string): string => folded(quote)[0].replace(/^ +| +$/g, "");
+
+/**
  * Find a quote in a folded text, ignoring case and runs of whitespace.
  *
  * @param text (string): the folded text.
@@ -187,19 +214,111 @@ function findQuote(
   end: number | null,
 ): [number, number] | null {
   const [side, near]: [0 | 1, number | null] = start !== null ? [0, start] : [1, end];
-  const wanted = folded(quote)[0].replace(/^ +| +$/g, "");
   let best: [number, number] | null = null;
-  let pos = wanted ? text.indexOf(wanted) : -1;
-  while (pos >= 0) {
-    const stop = pos + wanted.length;
-    if ((pos === 0 || at[pos - 1] !== at[pos]) && (stop === at.length || at[stop] !== at[stop - 1])) {
-      const found: [number, number] = [at[pos]!, at[stop - 1]! + 1];
-      if (best === null || (near !== null && Math.abs(found[side] - near) < Math.abs(best[side] - near))) best = found;
-      if (near === null || found[side] >= near) break;
-    }
-    pos = text.indexOf(wanted, pos + 1);
+  for (const found of quoteSpots(text, at, quote)) {
+    if (best === null || (near !== null && Math.abs(found[side] - near) < Math.abs(best[side] - near))) best = found;
+    if (near === null || found[side] >= near) break;
   }
   return best;
+}
+
+/**
+ * Find a quote in a text, word for word first, then ignoring case and runs of whitespace.
+ *
+ * @param text (string): the text.
+ * @param quote (string): the quote as given.
+ * @return ([number, number, QuoteAlignment] | null): the start and end code-point offsets and how it matched, or null when the text does not hold it.
+ */
+export function locateQuote(text: string, quote: string): [number, number, QuoteAlignment] | null {
+  if (isUnstorable(quote)) return null;
+  const wanted = pyStrip(quote);
+  const at = text.indexOf(wanted);
+  if (at >= 0) {
+    const start = cpLen(text.slice(0, at));
+    return [start, start + cpLen(wanted), "exact"];
+  }
+  const found = findQuote(...folded(text), wanted, null, null);
+  return found === null ? null : [...found, "normalized"];
+}
+
+/**
+ * Look for a stored quote until its places settle how it drifted.
+ *
+ * @param text (string): the folded text.
+ * @param at (number[]): the source offset of each folded UTF-16 unit.
+ * @param quote (string): the quote.
+ * @param start (number | null): the stored start offset.
+ * @param end (number | null): the stored end offset.
+ * @return (Array<[number, number]> | null): up to two places that hold the quote, or null when the stored one does.
+ */
+function quotePlaces(
+  text: string,
+  at: number[],
+  quote: string,
+  start: number | null,
+  end: number | null,
+): Array<[number, number]> | null {
+  const placed = start !== null || end !== null;
+  const spots: Array<[number, number]> = [];
+  for (const spot of quoteSpots(text, at, quote)) {
+    if (placed && (start ?? spot[0]) === spot[0] && (end ?? spot[1]) === spot[1]) return null;
+    if (spots.length < 2) spots.push(spot);
+    if (spots.length === 2 && (start === null ? spot[1] > (end ?? 0) : spot[0] > start)) break;
+  }
+  return spots;
+}
+
+/**
+ * Tell how a stored quote drifted from the current text of its source.
+ *
+ * @param cps (readonly string[]): the code points of the current text.
+ * @param text (string): the folded text.
+ * @param at (number[]): the source offset of each folded UTF-16 unit.
+ * @param relationId (string): the relation the evidence backs.
+ * @param evidence (Evidence): the stored evidence, with a quote.
+ * @return (QuoteDrift | null): the drift, or null when the quote is still where it was.
+ */
+function quoteDrift(
+  cps: readonly string[],
+  text: string,
+  at: number[],
+  relationId: string,
+  evidence: Evidence,
+): QuoteDrift | null {
+  const { start_offset: start, end_offset: end } = evidence;
+  const quote = evidence.quote ?? "";
+  if (start !== null && end !== null && foldedQuote(cps.slice(start, end).join("")) === foldedQuote(quote)) return null;
+  const placed = start !== null || end !== null;
+  const spots = quotePlaces(text, at, quote, start, end);
+  if (spots === null) return null;
+  const drift = (status: QuoteDrift["status"], spot: [number, number] | null = null): QuoteDrift => ({
+    relation_id: relationId,
+    status,
+    evidence,
+    start_offset: spot === null ? null : spot[0],
+    end_offset: spot === null ? null : spot[1],
+  });
+  if (spots.length === 1) return placed ? drift("moved", spots[0]) : null;
+  if (spots.length > 1) return drift("ambiguous");
+  const place = start ?? (end ?? 0) - 1;
+  return drift(place >= 0 && place < cps.length ? "changed" : "gone");
+}
+
+/**
+ * Compare the stored quotes of a source with its current text.
+ *
+ * @param sourceId (string): the source id.
+ * @param text (string): the current text, normalized and masked as an insert stores it.
+ * @param cited (ReadonlyArray<[string, Evidence]>): each relation id with an evidence record that quotes the source.
+ * @return (QuoteCheck): how many quotes are intact, and the ones that drifted in the order given.
+ */
+export function quoteCheck(sourceId: string, text: string, cited: ReadonlyArray<[string, Evidence]>): QuoteCheck {
+  const [foldedText, at] = folded(text);
+  const cps = Array.from(text);
+  const drifted = cited
+    .map(([rid, evidence]) => quoteDrift(cps, foldedText, at, rid, evidence))
+    .filter((drift) => drift !== null);
+  return { source_id: sourceId, intact: cited.length - drifted.length, drifted };
 }
 
 /**
@@ -235,16 +354,18 @@ export async function checkQuotes(
     if (found === null) {
       const message = `quote ${pyRepr(ev.quote)} is not in the text of source ${pyRepr(sourceId)}; the relation was stored without it`;
       warnings.push({ ...insertWarning("quote_not_in_source", message), source_id: sourceId });
-      return { ...ev, quote: null, chunk_id: null, start_offset: null, end_offset: null };
+      return { ...ev, quote: null, chunk_id: null, start_offset: null, end_offset: null, alignment: null };
     }
     const [start, end] = found;
     const chunk = chunks.find((c) => c.start_offset <= start && end <= c.end_offset);
+    const quote = cps.slice(start, end).join("");
     return {
       ...ev,
-      quote: cps.slice(start, end).join(""),
+      quote,
       chunk_id: chunk === undefined ? null : ids.chunkId(version, chunk.index),
       start_offset: start,
       end_offset: end,
+      alignment: quote === ev.quote ? (ev.alignment ?? "exact") : "normalized",
     };
   };
   const relations = facts.relations.map((rel) => ({ ...rel, evidence: rel.evidence.map(locate) }));

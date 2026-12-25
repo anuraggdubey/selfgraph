@@ -2267,6 +2267,38 @@ function suite(spec: StoreSpec): void {
     expect(await listed(2019)).toEqual([]);
     expect(await listed(2035)).toEqual([[2, { role: "two" }, at(2024), latest!.invalidated_known_at, false]]);
     expect((await g.relations.list({ as_of: at(2030) })).items).toEqual([]);
+
+    const futureGraph = await graph();
+    await futureGraph.insert.facts({ relations: [annAt("acme", 2090)] }, { source_id: "hr" });
+    const futureBefore = await instant();
+    expect((await futureGraph.relations.list({ include_invalidated: true })).items).toEqual([]);
+    await futureGraph.sources.retire("hr", { at: at(2024) });
+    const [stored] = await futureGraph.relations.versions(ACME);
+
+    const listedFuture = async (asOf?: Date, knownAt?: Date) => {
+      const page = await futureGraph.relations.list({
+        include_invalidated: true,
+        ...(asOf ? { as_of: asOf } : {}),
+        ...(knownAt ? { known_at: knownAt } : {}),
+      });
+      return page.items.map((r) => [
+        r.id,
+        r.revision,
+        r.event_time,
+        r.invalidated_at,
+        r.invalidated_known_at,
+        r.is_current,
+      ]);
+    };
+
+    const expected = [[ACME, 1, at(2090), at(2024), stored!.invalidated_known_at, false]];
+    expect(await listedFuture()).toEqual(expected);
+    expect(await listedFuture(at(2030))).toEqual(expected);
+    expect(await listedFuture(at(2030), await instant())).toEqual(expected);
+    expect(await listedFuture(at(2030), futureBefore)).toEqual([]);
+    expect(await listedFuture(at(2023))).toEqual([]);
+    expect((await futureGraph.relations.list()).items).toEqual([]);
+    expect((await futureGraph.relations.list({ as_of: at(2090) })).items).toEqual([]);
   });
 
   it("historical retirement lists apply event-time corrections at known_at", async () => {

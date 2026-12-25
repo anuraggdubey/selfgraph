@@ -20,6 +20,7 @@ import {
   timeoutMs,
 } from "../internal/cypherGuard.js";
 import { activeStores } from "../internal/execution.js";
+import { realTarget } from "../internal/filePath.js";
 import { Lazy } from "../internal/lazy.js";
 import { isMissing, loadOptional, packageRequire } from "../internal/optional.js";
 import { comparePy, pyJsonDumps, pyRepr, pyStr } from "../internal/py.js";
@@ -37,6 +38,7 @@ import {
   type MatchNodesOptions,
   type NodeRow,
   type Props,
+  type StorePlan,
   type UpsertNodeOptions,
 } from "../protocols.js";
 import { checkOptions, keysOf } from "../validate.js";
@@ -54,6 +56,7 @@ import {
 } from "./cypherPrimitives.js";
 import { docs, edgeRow, firstDoc, mergedCurrentEdge, parseDoc } from "./docRows.js";
 import { normalizeRow, readTables } from "./kuzuValues.js";
+import { renderPlan } from "./plans.js";
 
 const SCHEMA = [
   "CREATE NODE TABLE IF NOT EXISTS N(pk STRING, id STRING, ns STRING, label STRING, doc STRING, PRIMARY KEY(pk))",
@@ -317,7 +320,7 @@ function requireTypedParams(params: Record<string, unknown> | null | undefined, 
  * Resolve a file path against the current directory and keep Kuzu's in-memory paths.
  *
  * @param path (string): the path.
- * @return (string): the database path used to open and cache the store.
+ * @return (string): the absolute database path.
  */
 export function databasePath(path: string): string {
   if (path === "" || path === ":memory:") return path;
@@ -329,13 +332,24 @@ export function databasePath(path: string): string {
 }
 
 /**
+ * Resolve a database path through its symlinks, so every spelling shares one database and one log file.
+ *
+ * @param path (string): the path.
+ * @return (string): the path of the file itself, which need not exist yet, or an in-memory path as it is.
+ */
+function realDatabasePath(path: string): string {
+  const file = databasePath(path);
+  return file === "" || file === ":memory:" ? file : realTarget(file);
+}
+
+/**
  * Report whether this process already holds the Kuzu database at a path.
  *
  * @param path (string): the database path.
  * @return (boolean): true when a store in this process has it open.
  */
 export function openHere(path: string): boolean {
-  return DATABASES.has(databasePath(path));
+  return DATABASES.has(realDatabasePath(path));
 }
 
 /**
@@ -485,6 +499,20 @@ function checkKuzuPackage(pkg: EnginePackage): void {
     throw exc;
   }
   checkKuzuVersion(kuzuVersion(kuzu), pkg);
+}
+
+const UNESCAPE = { escaped: "\\\\(.)", char: "\\1" };
+
+/**
+ * A field's text, unescaped from the JSON by a pattern that UNESCAPE binds.
+ *
+ * @return (string): the expression.
+ */
+function planColumn(alias: string, field: string): string {
+  if (field === "id" || field === "pk") return alias === "r" ? "r.sid" : `${alias}.${field}`;
+  if (alias === "r" && field === "type") return "r.etype";
+  const text = `CAST(json_extract(${alias}.doc, '${field}') AS STRING)`;
+  return `regexp_replace(substring(${text}, 2, size(${text}) - 2), $escaped, $char, 'g')`;
 }
 
 const pk = (ns: string, id: string): string => `${ns}\x00${id}`;
@@ -793,7 +821,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
         { code: "invalid_setting", field: "uri" },
       );
     }
-    this.path = databasePath(path);
+    this.path = realDatabasePath(path);
     this.cacheKey = this.path === "" || this.path === ":memory:" ? Symbol() : this.path;
     checkKuzuPackage(pkg);
     if (!DATABASES.has(this.cacheKey)) makeParent(this.path, pkg.engine);
@@ -1196,7 +1224,7 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
    * @param path (string): the database path.
    */
   static async closeDatabase(path: string): Promise<void> {
-    await KuzuStore.closeCachedDatabase(databasePath(path));
+    await KuzuStore.closeCachedDatabase(realDatabasePath(path));
   }
 
   private static async closeCachedDatabase(key: string | symbol): Promise<void> {
@@ -1752,6 +1780,20 @@ export class KuzuStore extends AutoCommitStore implements GraphStore {
       params,
     );
     return res.rows.map(edgeRow);
+  }
+
+  async readPlan(ns: string, plan: StorePlan): Promise<[string, Props, CypherRow[]]> {
+    const scope = plan.relation
+      ? "r.ns = $ns AND r.is_current = true AND a.label = $label AND b.label = $label"
+      : "a.ns = $ns AND a.label = $label";
+    const keyed = plan.where.map((filter): StorePlan["where"][number] => {
+      const [alias, field, op, value] = filter;
+      return alias !== "r" && field === "id" && op === "eq" ? [alias, "pk", op, pk(ns, value as string)] : filter;
+    });
+    const [where, items, tail, found] = renderPlan({ ...plan, where: keyed }, scope, planColumn);
+    const query = `MATCH (a:N)${plan.relation ? "-[r:R]->(b:N)" : ""} WHERE ${where} RETURN ${items} ${tail}`;
+    const params = { ns, label: L_ENTITY, ...found, ...(query.includes("$escaped") ? UNESCAPE : {}) };
+    return [query, params, (await this._run(query, params)).rows];
   }
 
   async childNodes(

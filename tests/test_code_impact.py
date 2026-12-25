@@ -3,8 +3,8 @@ from pathlib import Path
 import pytest
 from helpers import cli, fresh_graph, kuzu_main, make_store, mcp_session, run, unique_ns
 
-from selfgraph import NotFoundError, SyncSelfGraph, ValidationError
-from selfgraph.code._languages import LANGUAGES
+from selfgraph import Entity, NotFoundError, SyncSelfGraph, ValidationError
+from selfgraph.code._languages import LANGUAGES, in_tests
 
 FIXTURE = Path(__file__).parent / "fixtures" / "code"
 CALLS = [
@@ -180,6 +180,92 @@ def test_impact_walks_from_a_constructed_class_into_its_constructor(
     assert run(g.code.impact(ctor, types=["CALLS"])).reached == []
 
 
+INHERITED = {
+    "app.py": (
+        "class Base:\n"
+        "    def __init__(self):\n"
+        "        self.x = 1\n"
+        "\n"
+        "\n"
+        "class Mid(Base):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "class Leaf(Mid):\n"
+        "    pass\n"
+        "\n"
+        "\n"
+        "class Own(Base):\n"
+        "    def __init__(self):\n"
+        "        self.y = 2\n"
+        "\n"
+        "\n"
+        "def get_leaf():\n"
+        "    return Leaf()\n"
+        "\n"
+        "\n"
+        "def get_own():\n"
+        "    return Own()\n"
+    ),
+    "app.ts": (
+        "class Base {\n"
+        "  constructor(readonly x = 1) {}\n"
+        "}\n"
+        "class Leaf extends Base {}\n"
+        "class Own extends Base {\n"
+        "  y: number;\n"
+        "  constructor() {\n"
+        "    this.y = 2;\n"
+        "  }\n"
+        "}\n"
+        "export function getLeaf() {\n"
+        "  return new Leaf();\n"
+        "}\n"
+        "export function getOwn() {\n"
+        "  return new Own();\n"
+        "}\n"
+    ),
+}
+
+
+def test_impact_walks_between_a_base_constructor_and_the_subclasses_that_inherit_it(tmp_path):
+    pytest.importorskip(LANGUAGES["python"]["grammar"]["module"])
+    pytest.importorskip(LANGUAGES["typescript"]["grammar"]["module"])
+    for path, text in INHERITED.items():
+        (tmp_path / path).write_text(text)
+    g = fresh_graph("impact-inherit")
+    run(g.code.index(str(tmp_path), languages=["python", "typescript"]))
+
+    def walked(result):
+        return [(r.entity.id, r.distance, r.via.type) for r in result.reached]
+
+    inherited = [
+        ("class:app.py:mid", 1, "EXTENDS"),
+        ("class:app.py:leaf", 2, "EXTENDS"),
+        ("function:app.py:get_leaf", 3, "CONSTRUCTS"),
+    ]
+    assert walked(run(g.code.impact("method:app.py:base.__init__"))) == [
+        ("class:app.py:base", 1, "CONTAINS"),
+        *((eid, distance + 1, via) for eid, distance, via in inherited),
+    ]
+    assert walked(run(g.code.change_impact({"app.py": [[1, 1], [3, 3]]}))) == inherited
+    assert walked(run(g.code.impact("function:app.py:get_leaf", direction="out"))) == [
+        ("class:app.py:leaf", 1, "CONSTRUCTS"),
+        ("class:app.py:mid", 2, "EXTENDS"),
+        ("class:app.py:base", 3, "EXTENDS"),
+        ("method:app.py:base.__init__", 4, "CONTAINS"),
+    ]
+    assert walked(run(g.code.impact("function:app.py:get_own", direction="out"))) == [
+        ("class:app.py:own", 1, "CONSTRUCTS"),
+        ("method:app.py:own.__init__", 2, "CONTAINS"),
+    ]
+    assert walked(run(g.code.impact("method:app.ts:base.constructor"))) == [
+        ("class:app.ts:base", 1, "CONTAINS"),
+        ("class:app.ts:leaf", 2, "EXTENDS"),
+        ("function:app.ts:getleaf", 3, "CONSTRUCTS"),
+    ]
+
+
 PASSED = {
     "app.py": (
         "import asyncio\nimport functools\n\n\ndef helper(x):\n    return x + 1\n\n\ndef direct():\n"
@@ -224,3 +310,58 @@ def test_impact_reaches_callers_that_pass_a_function_as_a_value(tmp_path):
     ]
     called = run(g.code.impact("function:util.ts:helper", types=["CALLS"])).reached
     assert [r.entity.id for r in called] == ["function:util.ts:direct"]
+
+
+TESTED = {
+    "src/stats.py": "def total(xs):\n    return sum(xs)\n\n\ndef avg(xs):\n    return total(xs) / len(xs)\n",
+    "tests/test_stats.py": (
+        "from src.stats import avg, total\n\n\ndef test_avg():\n    assert avg([1]) == 1\n\n\n"
+        "def test_total():\n    assert total([1]) == 1\n"
+    ),
+}
+
+
+def test_impact_lists_the_tests_that_reach_a_symbol_and_counts_only_them_toward_limit(tmp_path):
+    pytest.importorskip(LANGUAGES["python"]["grammar"]["module"])
+    for path, text in TESTED.items():
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text(text)
+    g = fresh_graph("impact-tests")
+    run(g.code.index(str(tmp_path), languages=["python"]))
+    total = "function:src/stats.py:total"
+    direct, transitive = (f"function:tests/test_stats.py:{name}" for name in ("test_total", "test_avg"))
+    found = run(g.code.impact(total, tests=True))
+    assert [(r.entity.id, r.distance) for r in found.reached] == [(direct, 1), (transitive, 2)]
+    assert (found.start.id, found.truncated) == (total, False)
+    cut = run(g.code.impact(total, tests=True, limit=1))
+    assert ([r.entity.id for r in cut.reached], cut.truncated) == ([direct], True)
+    changed = run(g.code.change_impact({"src/stats.py": [(2, 2)]}, tests=True))
+    assert ([e.id for e in changed.changed], changed.reached) == ([total], found.reached)
+    with pytest.raises(ValidationError, match="tests must be a boolean, got str") as caught:
+        run(g.code.impact(total, tests="yes"))
+    assert caught.value.field == "tests"
+
+
+@pytest.mark.parametrize(
+    ("path", "language", "name", "expected"),
+    [
+        ("tests/helpers.py", "python", "graph", True),
+        ("app/tests.py", "python", "check", True),
+        ("pkg/stats_test.go", "go", "TestAvg", True),
+        ("web/stats.spec.ts", "typescript", "web/stats.spec.ts", True),
+        ("app/src/commonTest/kotlin/Stats.kt", "kotlin", "Stats.avg", True),
+        ("App.Tests/Stats.cs", "c_sharp", "Stats.Avg", True),
+        ("src/ATest.java", "java", "ATest.works", True),
+        ("spec/stats_spec.rb", "ruby", "avg", True),
+        ("src/lib.rs", "rust", "tests.adds", True),
+        ("src/lib.rs", "rust", "latest.adds", False),
+        ("src/lib.py", "python", "tests.adds", False),
+        ("src/latest.py", "python", "avg", False),
+        ("src/Contest.java", "java", "Contest.run", False),
+        ("api/openapi_spec.py", "python", "load", False),
+    ],
+)
+def test_test_code_is_told_by_path_or_rust_module(path, language, name, expected):
+    props = {"path": path, "language": language}
+    entity = Entity.model_construct(id="function:x", type="Function", name=name, properties=props)
+    assert in_tests(entity) is expected

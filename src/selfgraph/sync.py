@@ -124,6 +124,7 @@ class _SyncDecisions(_SyncResource):
 class _SyncSources(_SyncResource):
     list = _sync(Sources.list)
     get = _sync(Sources.get)
+    check_quotes = _sync(Sources.check_quotes)
     retire = _sync(Sources.retire)
     erase = _sync(Sources.erase)
 
@@ -264,6 +265,7 @@ class SyncSelfGraph:
                     self._loop.close()
 
     run_cypher = _sync(SelfGraph.run_cypher)
+    query = _sync(SelfGraph.query)
     retrieve = _sync(SelfGraph.retrieve)
     check_citations = _sync(SelfGraph.check_citations)
     search = _sync(SelfGraph.search)

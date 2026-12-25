@@ -41,7 +41,7 @@ namespace.
 |--------|---------|---------|
 | `roots` | | One directory, or up to eight that form one graph. With several, each path starts with its root's directory name, so the roots need different names and must not overlap. |
 | `ref` | remote default branch | Branch, tag or commit for every remote root; rejected when all roots are local. |
-| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`. |
+| `languages` | every language whose grammar is installed | Language ids to index, such as `["python", "typescript"]`; `typescript` also selects `.tsx` files. Files of other languages are skipped as `not_selected`; one that an earlier run indexed is still read, so edges to what is stored of it stay, and `files` and `total_bytes` bound these files apart from the selected ones. |
 | `ignore` | none | Extra patterns in `.gitignore` syntax, applied at each root after its `.gitignore` and `.selfgraphignore` files. |
 | `remove_missing` | `True` | Retire the files indexed before that this run did not index, except the ones skipped for their language, grammar, or being unreadable, and files under an unreadable directory. See [Incremental runs](#incremental-runs). |
 | `limits` | `files` 5000, `file_bytes` 1 MiB, `total_bytes` 50 MiB, `entries` 200000, `entities` 200000, `relations` 500000 | Bounds on the run. Pass only the ones to change. A file over `file_bytes` is skipped; going over any other bound raises before anything is written. |
@@ -240,7 +240,7 @@ says how its name was bound.
 | Language | How an import finds its file |
 |----------|------------------------------|
 | Go | Reads the module path in `go.mod`. An import names every file of a package directory, by the last path segment before a version suffix such as `/v5`. |
-| Rust | Follows `crate::`, `self::`, and `super::`, `mod.rs` files, inline modules, and the names in `Cargo.toml`, so tests and examples reach `src/lib.rs`. |
+| Rust | Follows `crate::`, `self::`, and `super::`, `mod.rs` files, inline modules, nested `use` groups, and the names in `Cargo.toml`, so tests and examples reach `src/lib.rs`. |
 | Java, Kotlin, Scala, C# | Group files by declared package or namespace, so `src/test/java` sees `src/main/java`. An import names a package, a class, or a nested class. Scala also looks in the enclosing packages. C# `using static`, `global using`, and aliases work. |
 | PHP | Maps a namespace to folders. |
 | C, C++, Ruby, Shell, Lua, Solidity | Look next to the file and at each root. |
@@ -292,7 +292,10 @@ constructor, so constructing a class reaches what the constructor calls, and
 the callers of a constructor include the code that builds its class. A
 constructor is a method named by the language's `initializers`, such as
 `__init__` or `constructor`, or with `named_initializers` a method named after
-its class, as in Java and C#.
+its class, as in Java and C#. In those languages the walk also takes the
+`EXTENDS` relation between a class that declares no constructor and its bases, so a
+change to a base constructor reaches the code that builds such a subclass. With
+several bases it takes each one, whichever constructor runs.
 
 ```python
 callers = await graph.code.impact("function:src/app/models.py:format_name")
@@ -312,6 +315,7 @@ const callees = await graph.code.impact("function:src/app/main.py:main", { direc
 | `limit` | 500 | The most entities to return. `truncated` is true when more were reachable. |
 | `as_of`, `known_at` | now | Walk the relations valid then, or only what the graph held then, as `neighbors` does. |
 | `at_commit` | none | Walk the graph as indexed at a git commit; see [Reading at a commit](#reading-at-a-commit). |
+| `tests` | `false` | List only what is in test code; see [Tests that reach a symbol](#tests-that-reach-a-symbol). |
 
 The result has `start`, `reached`, and `truncated`. Each entry in `reached` is
 `{entity, distance, via}`: `distance` counts hops from the start, and `via` is
@@ -323,6 +327,33 @@ skips deleted entities. A missing start raises `NotFoundError`.
 
 From the CLI, run `selfgraph code impact ID`, with `--out` for callees
 ([CLI](cli.md#code-impact)). The MCP tool is the read-only `code_impact`.
+
+### Tests that reach a symbol
+
+`tests=True` on `impact` or `change_impact` lists in `reached` only what is in
+test code. The walk still goes through everything else, and only the tests
+count toward `limit`. `distance` is 1 when a test uses the symbol itself, and
+more when it gets there through other code.
+
+```python
+hits = await graph.code.impact("function:src/stats.py:total", tests=True)
+files = sorted({hit.entity.properties["path"] for hit in hits.reached})
+```
+
+```ts
+const hits = await graph.code.impact("function:src/stats.py:total", { tests: true });
+```
+
+Test code is told by its indexed path: a folder named `test`, `tests`, or
+`__tests__`, or ending in `Test` or `Tests`, such as `commonTest` or
+`App.Tests`; or a file named like `test_x.py`, `x_test.go`, `x.test.ts`,
+`x.spec.ts`, `x_spec.rb`, `XTest.java`, `X.t.sol`, `tests.py`, or `conftest.py`. In
+Rust, a declaration in a module named `test` or `tests` counts too. Helpers and
+fixtures in those files are listed as well: a pytest test that only names a
+fixture as a parameter has no call to it, so the fixture stands for it. Calls
+in a callback, such as `it("...", () => ...)`, belong to the file, so the test
+`File` is listed. Only calls the index resolved are followed, so an empty list
+does not prove that no test covers the symbol.
 
 ### Impact of a change
 
@@ -360,7 +391,13 @@ first, with `code index` or the git hook; the diff itself is not indexed.
 From the CLI, `selfgraph code impact --diff main...HEAD` runs
 `git diff --unified=0` on the range, and `--since REF` is short for
 `--diff REF...HEAD`, so it compares committed changes only and leaves out
-uncommitted ones. Run it from the folder you indexed, so the diff's paths
+uncommitted ones. `--diff` alone compares the work tree with `HEAD`, so it reads
+what is staged or edited but not committed, without untracked files. Run
+`code index` before it: the git hook indexes only what is committed, and line
+numbers read against an older text can point at the wrong declaration. A changed
+file whose present text is not indexed gives a `stale_index` notice. Add
+`--tests` for the tests that reach the change; a test the diff itself touches is
+in `changed`. Run it from the folder you indexed, so the diff's paths
 match the indexed ones. An index of several roots, such as
 `code index packages/api packages/web`, can't be matched from one folder.
 `code_impact` takes the diff or the ranges as `changes`.
@@ -644,6 +681,7 @@ indexed with its `reason`:
 | `not_utf8` | The file is not valid UTF-8. |
 | `unreadable` | The file cannot be read. |
 | `unparsable` | The parser could not read the file. |
+| `source_taken` | Another insert, such as `insert.text`, stored a source under the file's path. [Retire it](resources.md#sources) or store it under another id. |
 
 ## Incremental runs
 
@@ -669,7 +707,11 @@ Run `graph.code.index` again after an edit and only what changed is written:
   `retrieve`, and `entities.find` leave out one that nothing else still states.
 - A file this run skipped as `not_selected`, `no_grammar`, `grammar_missing`, or
   `unreadable`, or any file under a directory that raised `unreadable_directory`,
-  keeps what an earlier run indexed for it, since its text was not read.
+  keeps what an earlier run indexed for it.
+- A file whose path is the id of a source another insert wrote, such as a note, is
+  skipped as `source_taken`. The run neither replaces nor retires that source, and
+  an earlier index of the file stays as it was. Other files link only to what that
+  index holds.
 
 Each file that retired relations adds one `fact_retired_by_source` warning that
 counts them, such as `40 relations were retired: source util/text.py was
@@ -677,14 +719,19 @@ removed`, and its `source_diff.retired` lists their ids. `totals.retired` sums
 them over the run.
 
 A renamed file shows as `removed` under its old path and `added` under its new
-one. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
-and `as_of` still show the old code. Pass `remove_missing=False` to index part of
-a codebase, such as one folder, without retiring the rest.
+one, also when only letter case changed, which retires the old path even with
+`remove_missing=False`. Nothing is deleted, so [`diff`](retrieval.md#changes-between-known-times)
+and `as_of` still show the old code. Pass `remove_missing=False` to keep the
+files a run did not find.
+
+Index the same root each time, since paths are relative to it. After indexing
+`myapp`, indexing `myapp/src` on its own stores `src/util.py` a second time as
+`util.py`, and a later edit updates only one of the two.
 
 From the command line, `selfgraph code index DIR --watch` indexes again each time
 a file changes, including an ignore file above the root
 ([CLI](cli.md#code-index)), and `selfgraph code hook install`
-writes git hooks that index again after each commit, merge, and checkout
+writes git hooks that index this working tree again after each commit, merge, and checkout
 ([CLI](cli.md#code-hook-install)). The MCP `index_code` tool runs the same
 index on local directories inside the server's working directory or, when the server is started with
 `--allow-remote-code`, remote git URLs ([MCP](mcp.md#indexing-code)).

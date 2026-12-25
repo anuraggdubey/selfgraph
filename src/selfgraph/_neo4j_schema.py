@@ -43,6 +43,18 @@ _CAMEL_KEYS = {
 }
 
 
+def _object(value: object, where: str) -> Mapping[str, Any]:
+    """Require a JSON object.
+
+    @param value (object): the value.
+    @param where (str): its location, for the error message.
+    @return (Mapping[str, Any]): the value unchanged.
+    """
+    if not isinstance(value, Mapping):
+        raise ValidationError(f"{where} must be an object, got {type_name(value)}")
+    return value
+
+
 def _mapping(value: object, where: str) -> Mapping[str, Any]:
     """Require a JSON object, reading each camelCase key as its snake_case form; the snake_case key wins a clash.
 
@@ -50,10 +62,9 @@ def _mapping(value: object, where: str) -> Mapping[str, Any]:
     @param where (str): its location, for the error message.
     @return (Mapping[str, Any]): the value with snake_case keys.
     """
-    if not isinstance(value, Mapping):
-        raise ValidationError(f"{where} must be an object, got {type_name(value)}")
-    out = {_CAMEL_KEYS[k]: v for k, v in value.items() if k in _CAMEL_KEYS}
-    out.update((k, v) for k, v in value.items() if k not in _CAMEL_KEYS)
+    data = _object(value, where)
+    out = {_CAMEL_KEYS[k]: v for k, v in data.items() if k in _CAMEL_KEYS}
+    out.update((k, v) for k, v in data.items() if k not in _CAMEL_KEYS)
     return out
 
 
@@ -248,8 +259,8 @@ def _export_type(
     @param spec (EntityType | RelationType): the type; aliases are kept as an extra aliases key when present.
     @param scope (str): "node_type" or "relationship_type".
     @param constraints (list): the running constraints, extended with one per required property.
-    @param dropped (list[str]): the running list of dropped fields, extended with each json-typed property and each
-        field Neo4j has no counterpart for.
+    @param dropped (list[str]): the running list of dropped fields, extended with each json-typed property, value
+        rule, and field Neo4j has no counterpart for.
     @return (dict[str, Any]): the Neo4j type.
     """
     out: dict[str, Any] = {"label": label, "description": spec.description or ""}
@@ -262,6 +273,12 @@ def _export_type(
         {"type": "EXISTENCE", "property_names": [p.name], scope: label} for p in spec.properties if p.required
     )
     dropped.extend(f"{label}.{p.name} json type (exported as STRING)" for p in spec.properties if p.type == "json")
+    dropped.extend(
+        f"{label}.{p.name} {rule}"
+        for p in spec.properties
+        for rule in ("enum", "minimum", "maximum", "pattern")
+        if getattr(p, rule) is not None
+    )
     for field, value in (
         ("synonyms", spec.synonyms),
         ("mappings", getattr(spec, "mappings", None)),

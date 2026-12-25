@@ -13,6 +13,8 @@ from pydantic import (
     JsonValue,
     SecretStr,
     SerializerFunctionWrapHandler,
+    SkipValidation,
+    StrictBool,
     StrictFloat,
     field_validator,
     model_serializer,
@@ -53,7 +55,14 @@ __all__ = [
     "DecisionTrace",
     "InsertResult",
     "InsertWarning",
+    "HeldFact",
     "Page",
+    "PlanNode",
+    "PlanRelation",
+    "PlanFilter",
+    "PlanOrder",
+    "QueryPlan",
+    "QueryResult",
     "DeleteResult",
     "DropNamespaceResult",
     "DecayResult",
@@ -116,9 +125,15 @@ __all__ = [
     "SourceVersion",
     "SourceInfo",
     "SourceEraseResult",
+    "QuoteCheck",
+    "QuoteDrift",
     "SourceRetireResult",
     "Tombstone",
     "TermCoverage",
+    "MatchedValue",
+    "MissingInformation",
+    "AmbiguousEntity",
+    "TermAmbiguity",
     "AnswerabilityReport",
     "LintIssue",
     "Readiness",
@@ -503,6 +518,7 @@ T = TypeVar("T")
 Stance = Literal["preference", "disinterest"]
 Status = Literal["active", "completed", "reversed"]
 Outcome = Literal["created", "updated", "unchanged"]
+QuoteAlignment = Literal["exact", "normalized"]
 
 
 class Evidence(BaseModel):
@@ -517,6 +533,11 @@ class Evidence(BaseModel):
         default=None, description="Where the quote ends, in characters into the source text."
     )
     confidence: float | None = Field(default=None, description="How sure the extractor was, from 0 to 1.")
+    alignment: QuoteAlignment | None = Field(
+        default=None,
+        description="How the quote matched the source text: exact, normalized when only case or whitespace differed, "
+        "or null when it was not checked.",
+    )
 
 
 class InsertWarning(BaseModel):
@@ -764,6 +785,20 @@ class SourceInfo(BaseModel):
     decisions: int = 0
 
 
+class QuoteDrift(BaseModel):
+    relation_id: str
+    status: Literal["moved", "ambiguous", "changed", "gone"]
+    evidence: Evidence
+    start_offset: int | None = None
+    end_offset: int | None = None
+
+
+class QuoteCheck(BaseModel):
+    source_id: str
+    intact: int = 0
+    drifted: list[QuoteDrift] = Field(default_factory=list)
+
+
 class Tombstone(BaseModel):
     id: str
     kind: Literal["entity", "relation"]
@@ -846,6 +881,17 @@ def no_outcomes() -> dict[str, dict[str, int]]:
     }
 
 
+class HeldFact(BaseModel):
+    kind: Literal["relation", "preference", "decision"] = Field(description="The kind of fact that was held.")
+    reason: Literal["quote_missing", "quote_too_short", "quote_not_found"] = Field(
+        description="Why its quote failed the check."
+    )
+    quote: str | None = Field(default=None, description="The quote the model gave, if any.")
+    fact: dict[str, JsonValue] = Field(description="The fact as extracted, with entities by name.")
+    source_id: str | None = Field(default=None, description="The source the fact was extracted from.")
+    chunk_id: str | None = Field(default=None, description="The chunk the fact was extracted from.")
+
+
 class InsertResult(BaseModel):
     source_id: str | None = Field(default=None, description="The source the facts were read from, if any.")
     source_version: str | None = Field(default=None, description="The version of the source text this insert stored.")
@@ -856,6 +902,9 @@ class InsertResult(BaseModel):
     decisions: list[DecisionTrace] = Field(default_factory=list, description="The decision traces written.")
     warnings: list[InsertWarning] = Field(
         default_factory=list, description="What went wrong or was changed, with a code each."
+    )
+    held: list[HeldFact] = Field(
+        default_factory=list, description="The extracted facts not written because their quote failed the check."
     )
     merges: list[MergeRecord] = Field(default_factory=list, description="The entity merges entity resolution made.")
     tiers: dict[str, str] = Field(
@@ -955,8 +1004,8 @@ class UnmergeResult(BaseModel):
 
 
 class Page(BaseModel, Generic[T]):
-    items: list[T] = Field(default_factory=list)
-    next_cursor: str | None = None
+    items: list[T] = Field(default_factory=list, description="The records on this page.")
+    next_cursor: str | None = Field(default=None, description="The cursor of the next page; null on the last page.")
 
 
 class DeleteResult(BaseModel):
@@ -1090,6 +1139,47 @@ class CypherResult(BaseModel):
         return rows
 
 
+class PlanNode(InputModel):
+    var: str
+    type: str | None = None
+
+
+class PlanRelation(InputModel):
+    var: str
+    from_node: str
+    to_node: str
+    type: str | None = None
+
+
+class PlanFilter(InputModel):
+    field: str
+    op: Literal["eq", "ne", "lt", "lte", "gt", "gte", "in", "starts_with"] = "eq"
+    value: Annotated[str | list[str], SkipValidation]
+
+
+class PlanOrder(InputModel):
+    field: str
+    descending: StrictBool = False
+
+
+class QueryPlan(TopInputModel):
+    input_label: ClassVar[str] = "query plan"
+
+    nodes: list[PlanNode]
+    relations: list[PlanRelation] = Field(default_factory=list)
+    where: list[PlanFilter] = Field(default_factory=list)
+    select: list[str]
+    order_by: list[PlanOrder] = Field(default_factory=list)
+    limit: Annotated[int, SkipValidation] = 50
+
+
+class QueryResult(BaseModel):
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    query: str
+    params: dict[str, Any]
+
+
 class EntityInput(InputModel):
     input_label: ClassVar[str] = "entity"
 
@@ -1173,6 +1263,7 @@ class EvidenceInput(InputModel):
     start_offset: Annotated[int | None, BeforeValidator(_evidence_offset)] = None
     end_offset: Annotated[int | None, BeforeValidator(_evidence_offset)] = None
     confidence: StrictFloat | None = None
+    alignment: QuoteAlignment | None = None
 
     _clean_source_id = _check(_require_no_control, "evidence source_id", "source_id")
 
@@ -1221,6 +1312,10 @@ class CertificationInput(InputModel):
 
         if aware(self.at) > datetime.now(timezone.utc):
             raise ValidationError("certification at must not be in the future")
+        if self.until is not None and aware(self.until) > datetime.now(timezone.utc):
+            raise ValidationError("certification until must not be in the future")
+        if self.until is not None and aware(self.until) < aware(self.at):
+            raise ValidationError("certification until must not be before at")
         return self
 
 
@@ -1618,9 +1713,9 @@ class SearchResult(BaseModel):
 
 
 class EntityMatch(BaseModel):
-    entity: Entity
-    score: float
-    matched: Literal["name", "alias", "similarity", "external_id"]
+    entity: Entity = Field(description="The matched entity.")
+    score: float = Field(description="How well it matched, from 0 to 1.")
+    matched: Literal["name", "alias", "similarity", "external_id"] = Field(description="What the lookup matched.")
 
 
 class Neighbor(BaseModel):
@@ -1683,9 +1778,35 @@ class PathResult(BaseModel):
 
 class TermCoverage(BaseModel):
     term: str
-    status: Literal["entity", "type", "definition", "relation", "property", "passage", "schema_only", "missing"]
+    status: Literal[
+        "entity", "type", "definition", "relation", "property", "passage", "value", "schema_only", "missing"
+    ]
     matches: list[str] = Field(default_factory=list)
     certified: bool = False
+
+
+class MatchedValue(BaseModel):
+    term: str
+    entity_id: str
+    property: str
+    value: str
+
+
+class MissingInformation(BaseModel):
+    reason: Literal["no_terms", "not_stored", "schema_only", "not_connected", "hub_only", "no_shared_passage"]
+    terms: list[str] = Field(default_factory=list)
+
+
+class AmbiguousEntity(BaseModel):
+    id: str
+    name: str
+    type: str
+
+
+class TermAmbiguity(BaseModel):
+    term: str
+    count: int
+    entities: list[AmbiguousEntity] = Field(default_factory=list)
 
 
 class AnswerabilityReport(BaseModel):
@@ -1695,6 +1816,9 @@ class AnswerabilityReport(BaseModel):
     missing: list[str] = Field(default_factory=list)
     connected: bool
     hub_only: list[list[str]] = Field(default_factory=list)
+    matched_values: list[MatchedValue] = Field(default_factory=list)
+    missing_information: list[MissingInformation] = Field(default_factory=list)
+    ambiguities: list[TermAmbiguity] = Field(default_factory=list)
     note: str | None = None
     truncated: bool = False
 
@@ -1719,6 +1843,7 @@ class LintIssue(BaseModel):
         "type_off_schema",
         "missing_required_property",
         "property_type_mismatch",
+        "property_rule_violation",
         "endpoint_type_violation",
         "cardinality_violation",
         "unresolved_placeholder",

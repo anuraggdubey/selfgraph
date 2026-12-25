@@ -132,11 +132,19 @@ the same distinguishing tokens (`distinct_names`). Id derivation is unaffected.
 | The `+`, `#`, `%`, and `!` symbols, read as the words `plus`, `sharp`, `percent`, and `bang`, and a minus sign before a number, read as `minus`, must match. | `C`, `C++`, and `C#`, `A` and `A+`, `-5` and `5`, `Churn 50%` and `Churn 50` (but `C++` and `C plus plus` can merge) |
 | A dot that starts a word, read as the word `dot`, must match. | `.NET` and `NET` (but `.NET` and `Dot NET` can merge) |
 | When both names have several words, every word of the shorter one (of both, at equal length) needs a counterpart in the other. | `Katherine Zorkfuzzy` and `Katherine Zorkdefault` |
+| Without an LLM to confirm it, two one-word names, or two similar words, must differ by a misspelling, not only start alike. | `Austria` and `Australia`, `Niger` and `Nigeria`, `Bank of Austria` and `Bank of Australia` (but `Microsoft` and `Microsft` can merge) |
 
 A counterpart is a word it starts with or that starts with it, such as `Jon` and
 `Jonathan` or the initial `J`. It can also be a word whose Jaro-Winkler
 similarity reaches the threshold: `threshold` for `DefaultResolver`, the band's
 bottom for `LLMResolver`.
+
+Words differ by a misspelling when their Jaro similarity, without Winkler's
+bonus for a shared start, reaches the threshold. They also do when Jaro-Winkler
+reaches it and few letters have no match in the other word: one, or one in six
+of a word of 12 letters or more. `entities.find` with `fuzzy` and
+`maintenance.duplicate_entities` apply the same check. `LLMResolver` applies it
+to pairs at or above the band's top, which it then neither merges nor asks about.
 
 Examples:
 
@@ -319,14 +327,18 @@ missing keys. A moved preference or decision the survivor already has (same
 key and value, or same title) keeps the survivor's as it is, so unmerge leaves
 it unchanged and brings the absorbed one back beside it. It returns an
 `InsertResult` with
-the survivor, the moved objects, the record, and the `entity_merged` and
-`merge_self_loop` warnings.
+the survivor, the moved objects, the record, and the `entity_merged`,
+`merge_self_loop`, and conflict warnings.
 
 The record has reason `manual` and confidence 1.0, so `entities.merges` lists it
 and `unmerge` reverses it. With `contradiction="supersede"`, moving facts settles
 capped relation endpoints and opposite preference stances by event time. Unmerge
-restores facts retired by the merge. In other modes, the move leaves contradiction
-checks off; unmerge writes facts back with checks off in every mode.
+restores facts retired by the merge. In the `warn` and `llm` modes both facts stay
+current, and each moved one gets a `contradiction` warning that names the other;
+the LLM judge does not run. Values that differ under one preference key get
+`preference_value_changed`. `off` keeps both with no warning. When an insert joins
+stored entities, conflicts between them stay current with the same warnings in
+every mode but `off`. Unmerge writes facts back with checks off in every mode.
 
 - Both entities must exist (`NotFoundError`) and differ (`ValidationError`).
 - Their types must be compatible as for a resolver merge: the same, or related

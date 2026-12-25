@@ -26,6 +26,7 @@ from ..errors import (
 )
 from ..ids import quote_label, require_identifier
 from ..models import CypherResult, JsonValue
+from ..protocols import StorePlan
 from ..resolution import lookup_keys
 from ._cypher import (
     NO_REPLY,
@@ -43,6 +44,7 @@ from ._cypher import (
     within,
 )
 from ._docrows import docs, edge_row, first_doc, merged_current_edge, parse_doc
+from ._plans import render_plan
 
 __all__ = ["HydraDBStore"]
 
@@ -285,9 +287,16 @@ def _seek(alias: str, label: str | None, param: str) -> str:
     return f"UNWIND ${param} AS __{alias} MATCH ({alias}{'' if label is None else ':' + label} {{id: __{alias}}})"
 
 
+_PLAN_OPS = {"in": "NOT (NOT {} IN {})"}
 _BY_SID = f"MATCH ()-[r:{_EDGE} {{sid: $sid}}]->() WHERE {_same('r', 'ns', 'ns')}"
 _DELETE_BY_ID = "UNWIND $rows AS row MATCH (n {id: row.id}) DETACH DELETE n"
 _SET_BY_SID = f"UNWIND $rows AS row MATCH ()-[r:{_EDGE} {{sid: row.sid}}]->() WHERE {_same('r', 'ns', 'ns')}"
+
+
+def _plan_column(alias: str, field: str) -> str:
+    """Find where a query plan field is stored. @return (str): the expression."""
+    column = {"id": "sid", "type": "etype" if alias == "r" else "type"}.get(field, field)
+    return f"{alias}.`{column}`"
 
 
 def _keyed(alias: str, label: str, equals: dict | None, params: dict) -> str:
@@ -1259,16 +1268,19 @@ class HydraDBStore(AutoCommitStore):
         else:
             pattern = _keyed("n", label, equals, params)
             where = [_same("n", "ns", "ns")]
-        split = None
-        for i, (key, values) in enumerate(sorted((any_of or {}).items())):
-            if key != "id":
-                unique = _unique_values(values)
-                pred = f"n.`{require_identifier(key)}` IN $in{i}"
-                seeks = _prop_in_cost(unique) <= _PROP_IN_KEYS
-                where.append(pred if seeks else f"NOT (NOT {pred})")
-                params[f"in{i}"] = unique
-                if seeks and split is None and order_by == "id":
-                    split = f"in{i}"
+        lists = {
+            f"in{i}": (key, _unique_values(values))
+            for i, (key, values) in enumerate(sorted((any_of or {}).items()))
+            if key != "id"
+        }
+        seeks = [name for name, (_, unique) in lists.items() if _prop_in_cost(unique) <= _PROP_IN_KEYS]
+        if not seeks and ids is None and order_by == "id":
+            seeks = list(lists)[:1]
+        for name, (key, unique) in lists.items():
+            pred = f"n.`{require_identifier(key)}` IN ${name}"
+            where.append(pred if name in seeks else f"NOT (NOT {pred})")
+            params[name] = unique
+        split = seeks[0] if seeks and order_by == "id" else None
         where_after("n.sid", id_gt, where, params)
         ob = "sid" if order_by == "id" else require_identifier(order_by, "order_by")
         match = _seek("n", None, "iids") if pattern is None else f"MATCH ({pattern})"
@@ -1785,6 +1797,16 @@ class HydraDBStore(AutoCommitStore):
             params,
         )
         return [edge_row(r) for r in res.rows]
+
+    async def read_plan(self, ns: str, plan: StorePlan) -> tuple[str, dict[str, Any], list[dict]]:
+        """Run a query plan. @param plan (StorePlan): it. @return (tuple[str, dict, list]): query, parameters, rows."""
+        head, scope = f"(a:{L_ENTITY})", _same("a", "ns", "ns")
+        if plan.relation:
+            head = f"(a:{L_ENTITY} {{ns: $ns}})-[r:{_EDGE}]->(b:{L_ENTITY})"
+            scope = f"{_same('r', 'ns', 'ns')} AND NOT r.is_current <> true"
+        where, items, tail, params = render_plan(plan, scope, _plan_column, _PLAN_OPS)
+        query, params = f"MATCH {head} WHERE {where} RETURN {items} {tail}", {"ns": ns, **params}
+        return query, params, (await self._run(query, params)).rows
 
     async def child_nodes(
         self,

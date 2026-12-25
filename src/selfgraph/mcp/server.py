@@ -39,9 +39,10 @@ from ..errors import SelfGraphError, ValidationError, install_command, internal_
 from ..extraction.chunking import Chunking
 from ..ids import MAX_SAFE_INTEGER, _has_control, _has_surrogate, _require_namespace, type_name
 from ..llm.base import summarize_error
-from ..models import ContextEvidence, Stance, Status, check_options, validation_error
+from ..models import ContextEvidence, Stance, Status, check_options, did_you_mean, suggest_key, validation_error
 from ..resolution import ResolverMode
 from ..resources._common import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT
+from ..resources.maintenance import check_prune
 from ..retrieval import MAX_DEPTH, MAX_TERM_CHARS, MAX_TERMS
 from ..runtime import (
     DECISION_CLEARABLE,
@@ -75,6 +76,7 @@ from ..runtime import (
 )
 from ..schema import ContradictionMode, Schema, SchemaMode, as_schema, contradiction_caps
 from ..tiers import RerankTier, SeedTier
+from .spec import output_schema, tool_options
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -91,9 +93,11 @@ __all__ = ["configure", "close", "build_server", "run_stdio", "run_http", "TOOLS
 
 class _Evidence(list[ContextEvidence]):
     def __init__(self) -> None:
-        """A session's numbered evidence, with the lock that keeps its numbered retrieves one at a time."""
+        """A session's numbered evidence, the graph it last switched to, and the lock that runs its numbered retrieves
+        one at a time."""
         super().__init__()
         self.lock = asyncio.Lock()
+        self.graph: SelfGraph | None = None
 
 
 @dataclass
@@ -436,6 +440,7 @@ async def close() -> None:
     """
     graph, _state.graph = _state.graph, None
     opening, _state.opening = _state.opening, None
+    _state.evidence.graph = None
     if opening is not None:
         if not opening.done():
             opening.cancel()
@@ -515,15 +520,20 @@ async def draft_schema_from_tables(tables: list[dict[str, Any]], name: str | Non
 
 
 async def suggest_schema(
-    extend: bool = False, min_count: PositiveInteger = 1, format: Literal["selfgraph", "neo4j"] = "selfgraph"
+    extend: bool = False,
+    min_count: PositiveInteger = 1,
+    counts: StrictBool = False,
+    format: Literal["selfgraph", "neo4j"] = "selfgraph",
 ) -> dict[str, Any]:
     """Suggest a schema from what the namespace stores: each entity type with its property names, inferred types,
     and required flags, and each relation type with the from and to types seen. Placeholders are left out. extend
     returns only what the active schema does not declare yet (new types, relation types, endpoint types, properties).
-    min_count drops types and properties seen on fewer items. format "neo4j" renders it as a Neo4j graph schema."""
+    min_count drops types and properties seen on fewer items. counts returns the schema as draft beside how many
+    stored items back each type, property, and endpoint type. format "neo4j" renders it as a Neo4j graph schema."""
     g = await _graph_handle()
-    schema = await g.suggest_schema(extend=extend, min_count=min_count)
-    return schema.to_neo4j_ontology() if format == "neo4j" else to_jsonable(schema)
+    found = await g.suggest_schema(extend=extend, min_count=min_count, counts=True)
+    draft = found.draft.to_neo4j_ontology() if format == "neo4j" else to_jsonable(found.draft)
+    return {"draft": draft, "counts": to_jsonable(found.counts)} if counts else draft
 
 
 async def list_namespaces() -> dict[str, Any]:
@@ -540,7 +550,7 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
     the same project. It clears the evidence check_citations checks against."""
     _require_namespace(namespace)
     g = await _graph_handle()
-    settings = replace(_state.settings or settings_from_env(), namespace=namespace)
+    settings = replace(_state.settings or settings_from_env(), namespace=namespace, namespace_from=None)
     switched = build_graph(settings, store=g.store)
     switched._telemetry = g._telemetry
     switched._finishes_incomplete = _tool_profile(settings.tools) != "core"
@@ -549,7 +559,9 @@ async def use_namespace(namespace: str) -> dict[str, Any]:
         _state.graph, _state.settings = switched, settings
     else:
         selected[0] = switched
-    _session_evidence.get(_state.evidence).clear()
+    evidence = _session_evidence.get(_state.evidence)
+    evidence.clear()
+    evidence.graph = switched
     listed = await switched.namespaces()
     held = {n.namespace: n for n in listed}.get(namespace)
     similar = similar_namespaces(namespace, listed)
@@ -584,13 +596,14 @@ async def check_answerable(
 ) -> dict[str, Any]:
     """Check whether the graph holds what a question asks about before retrieving or answering. terms are the
     key phrases of the question (names, types, attributes); pass them when you can, else they are read from the
-    question. Each term is matched to entities, types, definitions, relation types, property keys, or a quotable
-    source passage holding all its words; a schema term with nothing stored for it is schema_only and counts as
-    missing. verdict is answerable, partial (missing lists what the graph lacks), uncertain (matched entities are
-    not connected within depth hops, or only through a hub, or the terms passages cover share no passage), or
-    not_answerable. A note means the check is lexical and embedding seeds may still find the missing terms, so try
-    retrieve before concluding. truncated true means the store judged only the rows the question names and those
-    within depth hops, so a missing term may still be stored.
+    question. Each term is matched to entities, types, definitions, relation types, property keys, a quotable source
+    passage holding all its words, or a stored property value (matched_values); a schema term with nothing stored for it
+    is schema_only and counts as missing. verdict is answerable, partial (missing lists what the graph lacks), uncertain
+    (matched entities are not connected within depth hops, or only through a hub, or the terms passages cover share no
+    passage), or not_answerable. missing_information gives the reason for each gap, and ambiguities the terms several
+    entities match, so ask which one is meant. A note means the check is lexical and embedding seeds may still find the
+    missing terms, so try retrieve before concluding. truncated true means the store judged only the rows the question
+    names and those within depth hops, so a missing term may still be stored.
     as_of (ISO 8601 or relative such as 7d) judges the graph as it stood then; known_at judges only what the graph
     held at that time, leaving out facts and corrections written later."""
     g = await _graph_handle()
@@ -606,7 +619,7 @@ async def check_answerable(
 
 
 _INSERT_RECORDS = ("entities", "relations", "preferences", "decisions", "merges")
-_INSERT_LISTS = (*_INSERT_RECORDS, "warnings")
+_INSERT_LISTS = (*_INSERT_RECORDS, "held", "warnings")
 _SOURCE_DIFF_LISTS = ("kept", "added", "retired")
 
 
@@ -648,13 +661,14 @@ def bounded_insert(data: dict[str, Any], full_result: bool = False) -> dict[str,
     @param data (dict[str, Any]): the insert result as JSON.
     @param full_result (bool): return the result as is.
     @return (dict[str, Any]): the result with the first DEFAULT_PAGE_LIMIT ids of each record list, the first
-        warnings (one per code), counts of each full list, and truncated true when a list was cut.
+        held facts, the first warnings (one per code), counts of each full list, and truncated true when a list was cut.
     """
     if full_result:
         return data
     counts: dict[str, Any] = {key: len(data[key]) for key in _INSERT_LISTS}
     for key in _INSERT_RECORDS:
         data[key] = [record["id"] for record in data[key][:DEFAULT_PAGE_LIMIT]]
+    data["held"] = data["held"][:DEFAULT_PAGE_LIMIT]
     data["warnings"] = _first_warnings(data["warnings"])
     truncated = any(len(data[key]) < counts[key] for key in _INSERT_LISTS)
     if data["source_diff"] is not None:
@@ -787,8 +801,8 @@ async def insert_text(
     text: only what older versions stated is retired. chunking markdown splits the stored text on headings and keeps
     each chunk's section, which retrieve shows above its passages.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
-    list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
+    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction, replace_source)
     g = await _graph_handle()
@@ -848,8 +862,8 @@ async def insert_facts(
     placeholder_created warning; inserting an entity with that id later fills it in. Evidence without a source_id
     cites source_id. To keep the source text for passages and citations, pass it with these facts to insert_text.
     The reply lists the ids of the first 50 entities, relations, preferences, decisions, and merges, the first 50
-    warnings with at least one of each code, and the first 50 of source_diff's kept, added, and retired, counts every
-    list in counts, and sets truncated when a list was cut; full_result returns every full record.
+    held facts, the first 50 warnings with at least one of each code, and the first 50 of source_diff's kept, added, and
+    retired, counts every list in counts, and sets truncated when a list was cut; full_result returns every full record.
     """
     await _check_write_policy(facts, schema, schema_mode, contradiction)
     at = parse_time(event_time, "event_time")
@@ -947,6 +961,7 @@ async def code_impact(
     known_at: str | None = None,
     changes: str | dict[str, list[list[int]]] | None = None,
     at_commit: str | None = None,
+    tests: bool = False,
 ) -> dict[str, Any]:
     """Follow CALLS, CONSTRUCTS, and REFERENCES from a code entity, such as a function id from index_code,
     transitively and beyond the 4 hops of neighbors: direction in (default) lists what reaches it, for the impact of
@@ -957,7 +972,8 @@ async def code_impact(
     as in retrieve. Instead of entity_id, changes takes unified diff text, such as git diff prints, or each path's
     changed [start, end] line ranges: changed lists the innermost declarations they touch, or the file when none
     does, reached what reaches any of them, deleted the ids of the declarations the diff removed, and notices each
-    unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve."""
+    unknown path or range in no declaration. at_commit reads the graph as indexed at a git commit, as in retrieve.
+    tests lists in reached only what is in test code, to find the tests to run."""
     if (entity_id is None) == (changes is None):
         raise ValidationError("code_impact takes entity_id or changes, exactly one of them", field="changes")
     g = await _graph_handle()
@@ -969,6 +985,7 @@ async def code_impact(
         "as_of": as_of,
         "known_at": known_at,
         "at_commit": at_commit,
+        "tests": tests,
     }
     if entity_id is not None:
         return to_jsonable(await g.code.impact(entity_id, **options))
@@ -1498,6 +1515,7 @@ async def retrieve(
     skip_hubs: StrictBool = False,
     numbered: StrictBool = False,
     rerank: RerankTier | None = None,
+    diversity: Fraction = 0,
     context_format: ContextFormat = "prompt",
     include_subgraph: StrictBool = False,
     format: Literal["json", "mermaid"] = "json",
@@ -1511,8 +1529,9 @@ async def retrieve(
     only the versions that took effect in it. at_commit (a git commit SHA, or a unique prefix) reads the code graph as
     indexed at that commit, or at its nearest indexed ancestor, by setting known_at. strategy, seeds (bm25, synonyms,
     embeddings), and rerank (off, lexical, embeddings), which reorders passages and graph records by relevance before
-    the budget, default to the server's level. hubs lists entities with 50 or more relations the walk reached; context
-    lines through one are marked (via hub), as weak links. skip_hubs stops the walk at hubs. Pass entity_ids (from
+    the budget, default to the server's level. diversity (0 to 1, default 0) moves records that repeat the words of a
+    higher one down before the budget. hubs lists entities with 50 or more relations the walk reached; context lines
+    through one are marked (via hub), as weak links. skip_hubs stops the walk at hubs. Pass entity_ids (from
     find_entities) instead of query to start from those entities as the seeds.
     context_format can be prompt (default), compact, markdown, or json.
     numbered numbers each context record in its header (GRAPH #3 | ...) and lists it in evidence as {n, kind, id,
@@ -1542,9 +1561,11 @@ async def retrieve(
             skip_hubs=skip_hubs,
             numbered=len(held) + 1 if numbered else False,
             rerank=rerank,
+            diversity=diversity,
             context_format=context_format,
         )
-        held.extend(result.evidence or ())
+        if held.graph is None or held.graph is g:
+            held.extend(result.evidence or ())
     if _pinned_namespace(_state.settings or settings_from_env()):
         result.similar = []
     data = to_jsonable(result)
@@ -2087,7 +2108,8 @@ def _unknown_tool(name: str, read_only: bool, tools: str, pinned: bool) -> Valid
                 code="tool_not_served",
                 field="read_only",
             )
-    return ValidationError(f"unknown tool {name!r}")
+    served = sorted(fn.__name__ for fn in _served_tools(read_only, tools, pinned))
+    return ValidationError(f"unknown tool {name!r}{did_you_mean(suggest_key(name, served))}")
 
 
 def _server_class():
@@ -2112,6 +2134,18 @@ def _server_class():
         ) from exc
 
 
+def _describe(tool: Tool) -> None:
+    """Advertise the description of each option of a registered tool, and the shape of its result.
+
+    @param tool (Tool): the registered tool, changed in place.
+    @return (None): nothing.
+    """
+    properties = tool.parameters["properties"]
+    for option, text in tool_options(tool.name, properties).items():
+        properties[option]["description"] = text
+    tool.fn_metadata.output_schema, tool.fn_metadata.output_model = output_schema(tool.name), None
+
+
 def _check_arguments(server: MCPServer, name: str, hinted: set[str]) -> None:
     """Make a registered tool reject undeclared argument names and return bad arguments as a structured error result.
 
@@ -2121,6 +2155,7 @@ def _check_arguments(server: MCPServer, name: str, hinted: set[str]) -> None:
     @return (None): nothing; the tool's argument model and run method are replaced in place.
     """
     tool = cast("Tool", server._tool_manager.get_tool(name))
+    _describe(tool)
     model = tool.fn_metadata.arg_model
     allowed = [field.alias or key for key, field in model.model_fields.items()]
     execute = cast(Callable[..., Awaitable[Any]], tool.run)
@@ -2243,7 +2278,9 @@ def _schedule(settings: GraphSettings, every: str | None, prune: str | None) -> 
             code="invalid_setting",
             field="maintenance_prune",
         )
-    return seconds, scheduled_prune(options)
+    planned = scheduled_prune(options)
+    check_prune(**planned)
+    return seconds, planned
 
 
 async def _maintain(every: float, prune: dict[str, Any]) -> None:
@@ -2482,6 +2519,13 @@ def _http_options(host: str, port: int | str, token: str | None) -> tuple[str, i
         raise ValidationError(
             "the token has leading or trailing whitespace or a control character, which no HTTP client can send; "
             "remove it, such as a \\r left by a file saved with Windows line endings",
+            code="invalid_setting",
+            field="token",
+        )
+    if token is not None and not token.isascii():
+        raise ValidationError(
+            "the token has a character outside ASCII, which HTTP clients refuse or encode differently; "
+            "pass a random one, such as the output of openssl rand -hex 32",
             code="invalid_setting",
             field="token",
         )

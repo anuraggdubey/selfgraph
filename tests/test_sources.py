@@ -4,7 +4,17 @@ import pytest
 from helpers import AUTO_COMMIT, WORKS_AT_SPEC, fresh_graph, run
 
 import selfgraph.resources.sources as sources_mod
-from selfgraph import NotFoundError, ValidationError, _ops, decision_id, preference_id, relation_id
+from selfgraph import (
+    Evidence,
+    NotFoundError,
+    Schema,
+    ValidationError,
+    _ops,
+    decision_id,
+    preference_id,
+    provenance,
+    relation_id,
+)
 
 PEOPLE = [{"type": "Person", "name": "Ann"}, {"type": "Company", "name": "Acme"}, {"type": "Company", "name": "Globex"}]
 WORKS = {"from_entity": "person:ann", "type": "WORKS_AT", "to_entity": "company:acme"}
@@ -60,6 +70,126 @@ def test_sources_reject_an_unknown_source_and_a_future_time():
     with pytest.raises(ValidationError, match="unknown option"):
         run(g.sources.retire("crm", mode="erase"))
     assert run(g.sources.get("crm")).source_version is not None
+
+
+FIRST_DRAFT = (
+    "Ann works at Acme. Ann advises Globex. Ann founded Initech. Ann left Umbrella in the spring of 2019. "
+    "Ann likes Hooli."
+)
+NEXT_DRAFT = "Ann  works at ACME. So, Ann advises Globex. Ann founded Initech! Ann founded Initech."
+QUOTES = {
+    "WORKS_AT": "works at",
+    "ADVISES": "Ann advises Globex",
+    "FOUNDED": "Ann founded Initech",
+    "LEFT": "Ann left Umbrella",
+    "LIKES": "Ann likes Hooli",
+}
+
+
+def _cited(quote, start, end):
+    return Evidence(source_id="memo", source_version="", quote=quote, start_offset=start, end_offset=end)
+
+
+def _quoting(quotes, source_id="memo"):
+    relations = [
+        {**WORKS, "type": rtype, "evidence": [{"source_id": source_id, "quote": quote}]}
+        for rtype, quote in quotes.items()
+    ]
+    return {"entities": PEOPLE[:2], "relations": relations}
+
+
+def test_check_quotes_tells_how_each_quote_drifted_from_the_current_text():
+    g = fresh_graph("sources-quotes")
+    run(g.insert.text(FIRST_DRAFT, source_id="memo", facts=_quoting(QUOTES)))
+    same = run(g.sources.check_quotes("memo", "\ufeff" + FIRST_DRAFT))
+    assert (same.source_id, same.intact, same.drifted) == ("memo", 5, [])
+
+    found = run(g.sources.check_quotes("memo", FIRST_DRAFT.replace("works at", "WORKS\nAT", 1)))
+    assert (found.intact, found.drifted) == (5, [])
+
+    found = run(g.sources.check_quotes("memo", NEXT_DRAFT))
+    at = NEXT_DRAFT.index("Ann advises")
+    moved = NEXT_DRAFT.index("works at")
+    drift = {d.relation_id: (d.status, d.start_offset, d.end_offset) for d in found.drifted}
+    ids = {rtype: relation_id("person:ann", rtype, "company:acme") for rtype in QUOTES}
+    assert drift == {
+        ids["WORKS_AT"]: ("moved", moved, moved + 8),
+        ids["ADVISES"]: ("moved", at, at + 18),
+        ids["FOUNDED"]: ("ambiguous", None, None),
+        ids["LEFT"]: ("changed", None, None),
+        ids["LIKES"]: ("gone", None, None),
+    }
+    assert {d.evidence.quote for d in found.drifted} == set(QUOTES.values())
+    assert run(g.sources.check_quotes("memo", FIRST_DRAFT)).intact == 5
+
+    run(g.relations.end(ids["LIKES"], at=datetime.now(timezone.utc)))
+    empty = run(g.sources.check_quotes("memo", ""))
+    assert sorted(d.relation_id for d in empty.drifted) == sorted(v for k, v in ids.items() if k != "LIKES")
+    assert {d.status for d in empty.drifted} == {"gone"}
+
+
+def test_check_quotes_reads_only_what_the_source_still_states():
+    g = fresh_graph("sources-quotes-live")
+    run(g.insert.text(FIRST_DRAFT, source_id="memo", facts=_quoting({"ADVISES": QUOTES["ADVISES"]})))
+    again = _quoting({"ADVISES": QUOTES["ADVISES"]})
+    run(g.insert.text(NEXT_DRAFT, source_id="memo", facts=again, replace_source=True))
+    found = run(g.sources.check_quotes("memo", NEXT_DRAFT))
+    assert (found.intact, found.drifted) == (1, [])
+
+    by_hand = _quoting({"KNOWS": "Ann knows Acme", "MET": "Ann"}, "call")
+    run(g.insert.facts(by_hand))
+    found = run(g.sources.check_quotes("call", "Ann knows Acme. Ann called."))
+    assert (found.intact, [d.status for d in found.drifted]) == (1, ["ambiguous"])
+    assert [d.status for d in run(g.sources.check_quotes("call", "Bob called.")).drifted] == ["gone", "gone"]
+
+    secret = "password=hunter2x9"
+    run(g.insert.text(f"Ann: {secret} ok", source_id="keys", facts=_quoting({"HAS": f"{secret} ok"}, "keys")))
+    assert run(g.sources.check_quotes("keys", f"Ann: {secret} ok")).intact == 1
+    assert run(g.sources.check_quotes("keys", f"Ann: {secret} ok", redact=False)).intact == 0
+
+    with pytest.raises(NotFoundError, match="Source 'nope' does not exist"):
+        run(g.sources.check_quotes("nope", "text"))
+    with pytest.raises(ValidationError, match="text must be a string, got number"):
+        run(g.sources.check_quotes("memo", 3))
+
+
+def test_check_quotes_covers_a_relation_until_its_scheduled_end():
+    g = fresh_graph("sources-quotes-scheduled")
+    run(g.insert.text(FIRST_DRAFT, source_id="memo", facts=_quoting(QUOTES)))
+    rid = relation_id("person:ann", "LEFT", "company:acme")
+    run(g.relations.end(rid, at=datetime.now(timezone.utc) + timedelta(days=1)))
+    assert run(g.relations.get(rid)) is not None
+    assert run(g.sources.check_quotes("memo", FIRST_DRAFT)).intact == 5
+
+
+def test_check_quotes_stops_looking_once_repeats_settle_the_answer(monkeypatch):
+    looked = []
+    spots = provenance._quote_spots
+
+    def counted(*args):
+        for spot in spots(*args):
+            looked.append(spot)
+            yield spot
+
+    monkeypatch.setattr(provenance, "_quote_spots", counted)
+    text = "ab " * 1000
+    for start, end, status, most in (
+        (None, None, "ambiguous", 2),
+        (31, 33, "ambiguous", 12),
+        (None, 31, "ambiguous", 11),
+        (30, None, None, 11),
+        (None, 62, None, 21),
+    ):
+        looked.clear()
+        found = provenance.quote_check("memo", text, [("relation:a", _cited("ab", start, end))])
+        assert ([d.status for d in found.drifted] or [None]) == [status]
+        assert len(looked) <= most
+
+
+def test_check_quotes_reads_an_end_offset_of_zero_as_no_place():
+    for text in ("", "Bob called."):
+        found = provenance.quote_check("memo", text, [("relation:a", _cited("Ann", None, 0))])
+        assert [d.status for d in found.drifted] == ["gone"]
 
 
 def test_sources_erase_removes_what_only_one_source_backs():
@@ -132,6 +262,17 @@ def test_sources_erase_takes_back_the_values_only_that_source_wrote():
     assert secret not in run(g.diff("2000-01-01")).model_dump_json()
 
 
+def test_sources_erase_keeps_an_alias_another_source_spells_with_an_invisible_character():
+    g = fresh_graph("sources-erase-alias")
+    run(g.entities.create("Acme", "Company"))
+    for source, alias in (("plain", "Zeta"), ("hidden", "Ze\u200bta")):
+        run(g.insert.facts({"entities": [{"type": "Company", "name": "Acme", "aliases": [alias]}]}, source_id=source))
+    run(g.sources.erase("plain"))
+    assert run(g.entities.get("company:acme")).aliases == ["Zeta"]
+    run(g.sources.erase("hidden"))
+    assert run(g.entities.get("company:acme")).aliases == []
+
+
 def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_the_source():
     g = fresh_graph("sources-erase-created")
     run(g.entities.create("Ann", "Person"))
@@ -164,6 +305,72 @@ def test_sources_erase_restores_what_the_source_superseded_from_its_own_start():
     assert (current.is_current, current.event_time.date().isoformat()) == (True, "2020-01-01")
     seen = run(g.retrieve(entity_ids=["person:ann"], as_of="2023-06-01")).subgraph.relations
     assert [r.id for r in seen] == [acme]
+
+
+class _Judge:
+    async def generate(self, *, system, user, output):
+        return output(retired=[1])
+
+
+@pytest.mark.parametrize("how", ["retire", "erase", "replace", "sync"])
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_withdrawing_a_source_brings_back_what_the_judge_retired_for_it(how, order):
+    g = fresh_graph("sources-judged", contradiction="llm", llm=_Judge(), extraction="regex")
+    globex, initech = ({**WORKS, "to_entity": f"company:{name}"} for name in ("globex", "initech"))
+    people = [*PEOPLE, {"type": "Company", "name": "Initech"}]
+    run(g.insert.facts({"entities": people, "relations": [WORKS]}, event_time="2020-01-01"))
+    for source, rel, year in (("one", globex, 2022), ("two", initech, 2023)):
+        facts = {"entities": people, "relations": [rel]}
+        run(g.insert.text(f"note {source}", source_id=source, facts=facts, event_time=f"{year}-01-01"))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:initech"]
+
+    def withdraw(source):
+        if how == "replace":
+            return run(g.insert.text("nothing", source_id=source, replace_source=True, facts={}))
+        return run(g.insert.sync({source: ""}) if how == "sync" else getattr(g.sources, how)(source))
+
+    withdraw(order[0])
+    left = "initech" if order[0] == "one" else "globex"
+    assert [r.to_entity for r in run(g.relations.list()).items] == [f"company:{left}"]
+    done = withdraw(order[1])
+    [back] = run(g.relations.list()).items
+    assert (back.id, back.revision, back.invalidated_by) == (relation_id(**WORKS), 2, None)
+    if how == "erase":
+        assert (back.event_time.year, done.restored_relations) == (2020, 1)
+    else:
+        rival = relation_id(**(initech if order[1] == "two" else globex))
+        assert back.event_time == run(g.relations.versions(rival))[0].invalidated_at
+
+
+def test_withdrawing_a_source_brings_back_only_what_is_still_stated():
+    g = fresh_graph("sources-judged-own", contradiction="llm", llm=_Judge(), extraction="regex")
+    globex, initech = ({**WORKS, "to_entity": f"company:{name}"} for name in ("globex", "initech"))
+    people = [*PEOPLE, {"type": "Company", "name": "Initech"}]
+    run(g.insert.facts({"entities": people, "relations": [WORKS]}))
+    for text, rel in (("old", globex), ("new", initech)):
+        run(g.insert.text(text, source_id="crm", facts={"entities": people, "relations": [rel]}))
+    run(g.sources.retire("crm"))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
+
+
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_withdrawing_what_max_count_and_the_judge_retired_brings_back_the_first_fact(order):
+    schema = Schema.model_validate(
+        {
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}, {"type": "LEFT"}],
+        }
+    )
+    g = fresh_graph("sources-judged-cap", contradiction="llm", llm=_Judge(), extraction="regex", schema=schema)
+    globex = {**WORKS, "to_entity": "company:globex"}
+    run(g.insert.facts({"entities": PEOPLE, "relations": [WORKS]}, event_time="2020-01-01"))
+    for source, rel, year in (("one", globex, 2021), ("two", {**globex, "type": "LEFT"}, 2022)):
+        facts = {"entities": PEOPLE, "relations": [rel]}
+        run(g.insert.text(f"note {source}", source_id=source, facts=facts, event_time=f"{year}-01-01"))
+    assert [r.type for r in run(g.relations.list()).items] == ["LEFT"]
+    for source in order:
+        run(g.sources.retire(source))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
 
 
 def test_sources_erase_keeps_a_preference_context_and_previews_the_decisions_it_takes():
