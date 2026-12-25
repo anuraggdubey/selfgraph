@@ -4313,7 +4313,7 @@ export async function retireRelations(
 /**
  * Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
  *
- * A relation that comes back is a new current revision. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others, unless keep names it. With kept, the moved relations stay as retired versions, so one that comes back starts no earlier than the latest end of a moved relation at its slot.
+ * A relation that comes back is a new revision, with a bounded interval when a future rival still displaces it. With inPlace the retired version becomes current again under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others, unless keep names it. With kept, the moved relations stay as retired versions, so one that comes back starts no earlier than the latest end of a moved relation at its slot.
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
@@ -4423,12 +4423,14 @@ export async function resettleEndpoints(
     }
   }
   const rows: EdgeWrite[] = [];
+  const starts = new Map<string, Date>();
   for (const edge of stale) {
-    if (ended.has(idOf(edge.props))) continue;
     const rel = relationOf(edge);
     const start = slotsOf(edge)
       .map(([slot]) => until.get(JSON.stringify(slot)))
       .reduce<Date>((a, b) => (b !== undefined && b > a ? b : a), effectiveTime(rel));
+    starts.set(rel.id, start);
+    if (ended.has(rel.id)) continue;
     const props = inPlace
       ? { ...edge.props, is_current: true, invalidated_at: null, invalidated_by: null, invalidated_known_at: null }
       : encodeRelationProps({
@@ -4443,12 +4445,19 @@ export async function resettleEndpoints(
         });
     rows.push([edge.type, edge.from_id, edge.to_id, props]);
   }
-  const restored = rows.length;
+  let restored = rows.length;
   rows.push(...older.values());
   for (const [rid, [by, when]] of ended) {
     const edge = read.get(rid)!;
     if (by === edge.props.invalidated_by && toIso(when) === edge.props.invalidated_at) continue;
     const gone = retiredEdge(edge, by, when, at, inPlace);
+    const start = starts.get(rid);
+    const previousEnd = fromIso(edge.props.invalidated_at);
+    if (kept && !inPlace && start !== undefined && previousEnd !== null && previousEnd <= start) {
+      if (when <= start) continue;
+      gone.props.event_time = toIso(start);
+      restored++;
+    }
     rows.push([gone.type, gone.from_id, gone.to_id, gone.props]);
   }
   precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);

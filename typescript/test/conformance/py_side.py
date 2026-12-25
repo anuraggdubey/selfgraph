@@ -3188,6 +3188,40 @@ async def sources_retire(graph):
             [latest_pref.revision, json_iso(latest_pref.invalidated_at)],
         ],
     }
+    previous = await scheduled.insert.facts(
+        {
+            "entities": [{"type": "Person", "name": "Bob"}, {"type": "Company", "name": "Initech"}],
+            "relations": [{**works, "from_entity": "person:bob", "event_time": "2020-01-01"}],
+        },
+        source_id="previous",
+    )
+    await scheduled.insert.facts(
+        {
+            "relations": [
+                {**works, "from_entity": "person:bob", "to_entity": "company:globex", "event_time": "2022-01-01"}
+            ]
+        },
+        source_id="middle",
+    )
+    successor = await scheduled.relations.create("person:bob", "WORKS_AT", "company:initech", event_time="2099-01-01")
+    retired_middle = await scheduled.sources.retire("middle", at="2024-01-01")
+    earlier = previous.relations[0]
+    restored = await scheduled.relations.versions(earlier.id)
+
+    async def related(as_of, **when):
+        result = await scheduled.retrieve(entity_ids=["person:bob"], as_of=as_of, **when)
+        return sorted(rel.id for rel in result.subgraph.relations)
+
+    timed["bounded_restore"] = {
+        "retired": retired_middle.source_diff.retired,
+        "before": await related("2023-01-01"),
+        "during": await related("2024-01-01"),
+        "end": await related("2099-01-01"),
+        "before_known": await related("2025-01-01", known_at=successor.created_at),
+        "versions": [
+            [r.revision, json_iso(r.event_time), json_iso(r.invalidated_at), r.invalidated_by] for r in restored
+        ],
+    }
     return {
         "scheduled": timed,
         "listed": listed,

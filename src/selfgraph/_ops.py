@@ -4167,10 +4167,11 @@ async def resettle_endpoints(
 ) -> int:
     """Settle again each max_count endpoint a deleted or moved relation sat at, as supersede would settle it now.
 
-    A relation that comes back is a new current revision. With in_place the retired version becomes current again
-    under its own revision, and one another relation still retires keeps its revision with the new pointer. A relation
-    only turns away no longer displaces the others, unless keep names it. With kept, the moved relations stay as
-    retired versions, so one that comes back starts no earlier than the latest end of a moved relation at its slot.
+    A relation that comes back is a new revision, with a bounded interval when a future rival still displaces it.
+    With in_place the retired version becomes current again under its own revision, and one another relation still
+    retires keeps its revision with the new pointer. A relation only turns away no longer displaces the others,
+    unless keep names it. With kept, the moved relations stay as retired versions, so one that comes back starts no
+    earlier than the latest end of a moved relation at its slot.
 
     @param runner (GraphPrimitives): graph runner.
     @param ns (str): namespace.
@@ -4240,10 +4241,14 @@ async def resettle_endpoints(
             for key, _ in _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"]):
                 until[key] = max(until.get(key, end), end)
     rows = []
+    starts: dict[str, datetime] = {}
     for edge in stale:
-        if edge["props"]["id"] in ended:
-            continue
         rel = _relation_of(edge)
+        slots = _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
+        start = max([effective_time(rel), *(until.get(k, _NEVER) for k, _ in slots)])
+        starts[rel.id] = start
+        if rel.id in ended:
+            continue
         if in_place:
             props = {
                 **edge["props"],
@@ -4253,13 +4258,12 @@ async def resettle_endpoints(
                 "invalidated_known_at": None,
             }
         else:
-            slots = _cap_slots(caps, edge["type"], edge["from_id"], edge["to_id"])
             props = encode_relation_props(
                 ns=ns,
                 id=rel.id,
                 revision=rel.revision + 1,
                 properties=rel.properties,
-                event_time=max(effective_time(rel), *(until.get(k, _NEVER) for k, _ in slots)),
+                event_time=start,
                 created_at=at,
                 is_current=True,
                 source_count=rel.source_count,
@@ -4271,6 +4275,13 @@ async def resettle_endpoints(
         edge = found[rid]
         if (by, to_iso(when)) != (edge["props"].get("invalidated_by"), edge["props"].get("invalidated_at")):
             gone = _retired(edge, by, when, at, in_place=in_place)
+            start = starts.get(rid)
+            previous_end = from_iso(edge["props"].get("invalidated_at"))
+            if kept and not in_place and start is not None and previous_end is not None and previous_end <= start:
+                if when <= start:
+                    continue
+                gone["props"]["event_time"] = to_iso(start)
+                restored += 1
             rows.append((gone["type"], gone["from_id"], gone["to_id"], gone["props"]))
     await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
     if rows:

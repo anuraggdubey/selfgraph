@@ -4345,8 +4345,46 @@ async function sourcesRetire(graph: SelfGraph): Promise<object> {
       [latestPref.revision, latestPref.invalidated_at ? jsonIso(latestPref.invalidated_at) : null],
     ],
   };
+  const previous = await scheduled.insert.facts(
+    {
+      entities: [
+        { type: "Person", name: "Bob" },
+        { type: "Company", name: "Initech" },
+      ],
+      relations: [{ ...works, from_entity: "person:bob", event_time: "2020-01-01" }],
+    },
+    { source_id: "previous" },
+  );
+  await scheduled.insert.facts(
+    {
+      relations: [{ ...works, from_entity: "person:bob", to_entity: "company:globex", event_time: "2022-01-01" }],
+    },
+    { source_id: "middle" },
+  );
+  const successor = await scheduled.relations.create("person:bob", "WORKS_AT", "company:initech", {
+    event_time: "2099-01-01",
+  });
+  const retiredMiddle = await scheduled.sources.retire("middle", { at: "2024-01-01" });
+  const restored = await scheduled.relations.versions(previous.relations[0]!.id);
+  const related = async (as_of: string, known_at?: Date) =>
+    (await scheduled.retrieve(null, { entity_ids: ["person:bob"], as_of, known_at })).subgraph.relations
+      .map((r) => r.id)
+      .sort();
+  const bounded = {
+    retired: retiredMiddle.source_diff.retired,
+    before: await related("2023-01-01"),
+    during: await related("2024-01-01"),
+    end: await related("2099-01-01"),
+    before_known: await related("2025-01-01", successor.created_at),
+    versions: restored.map((r) => [
+      r.revision,
+      r.event_time ? jsonIso(r.event_time) : null,
+      r.invalidated_at ? jsonIso(r.invalidated_at) : null,
+      r.invalidated_by,
+    ]),
+  };
   return {
-    scheduled: timed,
+    scheduled: { ...timed, bounded_restore: bounded },
     listed,
     retired: result.source_diff.retired,
     warnings: result.warnings.map((w) => [w.code, w.source_id, w.message]),

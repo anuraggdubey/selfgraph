@@ -126,6 +126,65 @@ function suite(spec: StoreSpec): void {
     }
   });
 
+  it("restores only the gap before a scheduled successor when retiring a source", async () => {
+    for (const older of [false, true]) {
+      const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+      const people = [...PEOPLE, { type: "Company", name: "Initech" }, { type: "Company", name: "Umbrella" }];
+      await g.insert.facts({ entities: people });
+      const old = older
+        ? (
+            await g.insert.facts(
+              { relations: [{ ...WORKS, to_entity: "company:umbrella", event_time: "2019-01-01" }] },
+              { source_id: "old" },
+            )
+          ).relations[0]!
+        : null;
+      const first = (
+        await g.insert.facts({ relations: [{ ...WORKS, event_time: "2020-01-01" }] }, { source_id: "wiki" })
+      ).relations[0]!;
+      const middle = (
+        await g.insert.facts(
+          { relations: [{ ...WORKS, to_entity: "company:globex", event_time: "2022-01-01" }] },
+          { source_id: "crm" },
+        )
+      ).relations[0]!;
+      const later = await g.relations.create("person:ann", "WORKS_AT", "company:initech", { event_time: "2099-01-01" });
+      const at = new Date("2024-01-01T00:00:00Z");
+      const related = async (as_of: string, when: RetrieveOptions = {}) =>
+        (await g.retrieve(null, { entity_ids: ["person:ann"], as_of, ...when })).subgraph.relations
+          .map((r) => r.id)
+          .sort();
+
+      expect(await related("2023-01-01")).toEqual([middle.id]);
+      expect(await related("2025-01-01")).toEqual([middle.id]);
+      expect((await g.sources.retire("crm", { at })).source_diff.retired).toEqual([middle.id]);
+      expect(await related("2021-01-01")).toEqual([first.id]);
+      expect(await related("2022-01-01")).toEqual([middle.id]);
+      expect(await related("2023-01-01")).toEqual([middle.id]);
+      expect(await related("2024-01-01")).toEqual([first.id]);
+      expect(await related("2098-12-31")).toEqual([first.id]);
+      expect(await related("2099-01-01")).toEqual([later.id]);
+      expect(await related("2025-01-01", { known_at: later.created_at })).toEqual([middle.id]);
+      const [restored, original] = await g.relations.versions(first.id);
+      expect([restored!.event_time, restored!.invalidated_at, restored!.invalidated_by]).toEqual([
+        at,
+        later.event_time,
+        later.id,
+      ]);
+      expect([original!.event_time, original!.invalidated_at, original!.invalidated_by]).toEqual([
+        first.event_time,
+        middle.event_time,
+        middle.id,
+      ]);
+      if (old) {
+        expect(await related("2019-06-01")).toEqual([old.id]);
+        expect(await g.relations.versions(old.id)).toHaveLength(1);
+      }
+      expect((await g.sources.retire("crm")).source_diff.retired).toEqual([]);
+      expect(await g.relations.versions(first.id)).toHaveLength(2);
+    }
+  });
+
   it("shortens a scheduled preference end when retiring its last source", async () => {
     for (const shared of [false, true]) {
       const g = open();

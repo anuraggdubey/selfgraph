@@ -81,6 +81,60 @@ def test_sources_retire_shortens_a_scheduled_relation_end():
         assert run(g.sources.retire("crm")).source_diff.retired == []
 
 
+def test_sources_retire_restores_only_the_gap_before_scheduled_successor():
+    for older in (False, True):
+        g = fresh_graph("sources-bounded-restore", schema=WORKS_AT_SPEC, contradiction="supersede")
+        people = [*PEOPLE, {"type": "Company", "name": "Initech"}, {"type": "Company", "name": "Umbrella"}]
+        run(g.insert.facts({"entities": people}))
+        if older:
+            prior = {**WORKS, "to_entity": "company:umbrella", "event_time": "2019-01-01"}
+            old = run(g.insert.facts({"relations": [prior]}, source_id="old")).relations[0]
+        first = run(g.insert.facts({"relations": [{**WORKS, "event_time": "2020-01-01"}]}, source_id="wiki")).relations[
+            0
+        ]
+        middle = run(
+            g.insert.facts(
+                {"relations": [{**WORKS, "to_entity": "company:globex", "event_time": "2022-01-01"}]},
+                source_id="crm",
+            )
+        ).relations[0]
+        later = run(g.relations.create("person:ann", "WORKS_AT", "company:initech", event_time="2099-01-01"))
+        at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+        def related(as_of, graph=g, **when):
+            return sorted(
+                r.id for r in run(graph.retrieve(entity_ids=["person:ann"], as_of=as_of, **when)).subgraph.relations
+            )
+
+        assert related("2023-01-01") == [middle.id]
+        assert related("2025-01-01") == [middle.id]
+        removed = run(g.sources.retire("crm", at=at))
+        assert removed.source_diff.retired == [middle.id]
+        assert related("2021-01-01") == [first.id]
+        assert related("2022-01-01") == [middle.id]
+        assert related("2023-01-01") == [middle.id]
+        assert related("2024-01-01") == [first.id]
+        assert related("2098-12-31") == [first.id]
+        assert related("2099-01-01") == [later.id]
+        assert related("2025-01-01", known_at=later.created_at) == [middle.id]
+        restored, original = run(g.relations.versions(first.id))
+        assert (restored.event_time, restored.invalidated_at, restored.invalidated_by) == (
+            at,
+            later.event_time,
+            later.id,
+        )
+        assert (original.event_time, original.invalidated_at, original.invalidated_by) == (
+            first.event_time,
+            middle.event_time,
+            middle.id,
+        )
+        if older:
+            assert related("2019-06-01") == [old.id]
+            assert len(run(g.relations.versions(old.id))) == 1
+        assert run(g.sources.retire("crm")).source_diff.retired == []
+        assert len(run(g.relations.versions(first.id))) == 2
+
+
 def test_sources_retire_shortens_a_scheduled_preference_end():
     for shared in (False, True):
         g = fresh_graph("sources-scheduled-preference")
