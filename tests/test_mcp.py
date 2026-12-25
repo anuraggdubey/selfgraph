@@ -89,6 +89,18 @@ def test_namespace_tools_list_switch_and_scope_every_tool():
         assert run(srv.list_namespaces())["active"] == first
 
 
+def test_use_namespace_leaves_the_namespace_of_the_worktree(tmp_path, monkeypatch):
+    (tmp_path / "repo/.git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "repo")
+    with mcp_session(namespace_from="worktree"):
+        start = run(srv.list_namespaces())["active"]
+        assert ":worktree:repo-" in start
+        other = unique_ns("ns-other")
+        assert run(srv.use_namespace(other))["previous"] == start
+        run(srv.close())
+        assert run(srv.list_namespaces())["active"] == other
+
+
 def test_an_empty_namespace_names_one_that_differs_only_by_case_or_separators():
     with mcp_session(prefix="Proj-A"):
         held = run(srv.list_namespaces())["active"]
@@ -767,7 +779,7 @@ def test_937_graph_diff_timeline_returns_json_through_the_server(server):
 @needs_mcp
 def test_unknown_tool_is_a_structured_invalid_argument_error(server):
     assert tool_failure(server, "list_entitys", {}) == {
-        "error": "unknown tool 'list_entitys'",
+        "error": "unknown tool 'list_entitys'; did you mean 'list_entities'?",
         "error_type": "ValidationError",
         "code": "invalid_argument",
         "retryable": False,
@@ -1106,7 +1118,7 @@ def _people_at_missing_companies(count, prefix="p"):
 def test_insert_tools_send_ids_and_counts_unless_full_result(server):
     small = run(server.call_tool("insert_facts", {"facts": AB_FACTS})).structured_content
     assert (small["counts"], small["truncated"]) == (
-        {"entities": 2, "relations": 1, "preferences": 0, "decisions": 0, "warnings": 0, "merges": 0},
+        {"entities": 2, "relations": 1, "preferences": 0, "decisions": 0, "held": 0, "warnings": 0, "merges": 0},
         False,
     )
     assert (small["entities"], small["relations"]) == (["t:a", "t:b"], ["relation:ab"])
@@ -1174,9 +1186,11 @@ def test_insert_reply_keeps_one_warning_of_each_code():
             "decisions": [],
             "warnings": warnings,
             "merges": [],
+            "held": [{"kind": "relation", "quote": str(i)} for i in range(page + 4)],
             "source_diff": None,
         }
     )
+    assert [h["quote"] for h in kept["held"]] == [str(i) for i in range(page)] and kept["counts"]["held"] == page + 4
     assert [w["message"] for w in kept["warnings"]] == [str(i) for i in range(page - 1)] + ["last"]
     assert (kept["counts"]["warnings"], kept["truncated"]) == (page + 11, True)
     many = [{"code": f"c{i}", "message": ""} for i in range(page + 3)]

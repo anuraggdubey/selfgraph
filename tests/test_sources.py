@@ -7,6 +7,7 @@ import selfgraph.resources.sources as sources_mod
 from selfgraph import (
     Evidence,
     NotFoundError,
+    Schema,
     ValidationError,
     _ops,
     decision_id,
@@ -370,6 +371,17 @@ def test_sources_erase_takes_back_the_values_only_that_source_wrote():
     assert secret not in run(g.diff("2000-01-01")).model_dump_json()
 
 
+def test_sources_erase_keeps_an_alias_another_source_spells_with_an_invisible_character():
+    g = fresh_graph("sources-erase-alias")
+    run(g.entities.create("Acme", "Company"))
+    for source, alias in (("plain", "Zeta"), ("hidden", "Ze\u200bta")):
+        run(g.insert.facts({"entities": [{"type": "Company", "name": "Acme", "aliases": [alias]}]}, source_id=source))
+    run(g.sources.erase("plain"))
+    assert run(g.entities.get("company:acme")).aliases == ["Zeta"]
+    run(g.sources.erase("hidden"))
+    assert run(g.entities.get("company:acme")).aliases == []
+
+
 def test_sources_erase_keeps_a_created_entity_and_drops_the_merges_that_moved_the_source():
     g = fresh_graph("sources-erase-created")
     run(g.entities.create("Ann", "Person"))
@@ -402,6 +414,113 @@ def test_sources_erase_restores_what_the_source_superseded_from_its_own_start():
     assert (current.is_current, current.event_time.date().isoformat()) == (True, "2020-01-01")
     seen = run(g.retrieve(entity_ids=["person:ann"], as_of="2023-06-01")).subgraph.relations
     assert [r.id for r in seen] == [acme]
+
+
+class _Judge:
+    async def generate(self, *, system, user, output):
+        return output(retired=[1])
+
+
+def test_source_retirement_restores_a_judged_fact_until_its_scheduled_successor():
+    schema = Schema.model_validate(
+        {
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}, {"type": "LEFT"}],
+        }
+    )
+    g = fresh_graph("sources-judged-bounded", schema=schema, contradiction="llm", llm=_Judge(), extraction="regex")
+    people = [*PEOPLE, {"type": "Company", "name": "Initech"}]
+    first = run(
+        g.insert.facts({"entities": people, "relations": [WORKS]}, source_id="wiki", event_time="2020-01-01")
+    ).relations[0]
+    invalidator = run(
+        g.insert.text(
+            "Ann left Acme.", source_id="crm", facts={"relations": [{**WORKS, "type": "LEFT"}]}, event_time="2022-01-01"
+        )
+    ).relations[0]
+    assert run(g.relations.versions(first.id))[0].invalidated_by == invalidator.id
+    later = run(g.relations.create("person:ann", "WORKS_AT", "company:initech", event_time="2099-01-01"))
+    at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    def related(as_of, **when):
+        return sorted(r.id for r in run(g.retrieve(entity_ids=["person:ann"], as_of=as_of, **when)).subgraph.relations)
+
+    assert related("2023-01-01") == [invalidator.id]
+    assert run(g.sources.retire("crm", at=at)).source_diff.retired == [invalidator.id]
+    assert related("2021-01-01") == [first.id]
+    assert related("2023-01-01") == [invalidator.id]
+    assert related("2024-01-01") == [first.id]
+    assert related("2098-12-31") == [first.id]
+    assert related("2099-01-01") == [later.id]
+    assert related("2025-01-01", known_at=later.created_at) == [invalidator.id]
+    restored, original = run(g.relations.versions(first.id))
+    assert (restored.event_time, restored.invalidated_at, restored.invalidated_by) == (at, later.event_time, later.id)
+    assert (original.event_time, original.invalidated_at, original.invalidated_by) == (
+        first.event_time,
+        invalidator.event_time,
+        invalidator.id,
+    )
+
+
+@pytest.mark.parametrize("how", ["retire", "erase", "replace", "sync"])
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_withdrawing_a_source_brings_back_what_the_judge_retired_for_it(how, order):
+    g = fresh_graph("sources-judged", contradiction="llm", llm=_Judge(), extraction="regex")
+    globex, initech = ({**WORKS, "to_entity": f"company:{name}"} for name in ("globex", "initech"))
+    people = [*PEOPLE, {"type": "Company", "name": "Initech"}]
+    run(g.insert.facts({"entities": people, "relations": [WORKS]}, event_time="2020-01-01"))
+    for source, rel, year in (("one", globex, 2022), ("two", initech, 2023)):
+        facts = {"entities": people, "relations": [rel]}
+        run(g.insert.text(f"note {source}", source_id=source, facts=facts, event_time=f"{year}-01-01"))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:initech"]
+
+    def withdraw(source):
+        if how == "replace":
+            return run(g.insert.text("nothing", source_id=source, replace_source=True, facts={}))
+        return run(g.insert.sync({source: ""}) if how == "sync" else getattr(g.sources, how)(source))
+
+    withdraw(order[0])
+    left = "initech" if order[0] == "one" else "globex"
+    assert [r.to_entity for r in run(g.relations.list()).items] == [f"company:{left}"]
+    done = withdraw(order[1])
+    [back] = run(g.relations.list()).items
+    assert (back.id, back.revision, back.invalidated_by) == (relation_id(**WORKS), 2, None)
+    if how == "erase":
+        assert (back.event_time.year, done.restored_relations) == (2020, 1)
+    else:
+        rival = relation_id(**(initech if order[1] == "two" else globex))
+        assert back.event_time == run(g.relations.versions(rival))[0].invalidated_at
+
+
+def test_withdrawing_a_source_brings_back_only_what_is_still_stated():
+    g = fresh_graph("sources-judged-own", contradiction="llm", llm=_Judge(), extraction="regex")
+    globex, initech = ({**WORKS, "to_entity": f"company:{name}"} for name in ("globex", "initech"))
+    people = [*PEOPLE, {"type": "Company", "name": "Initech"}]
+    run(g.insert.facts({"entities": people, "relations": [WORKS]}))
+    for text, rel in (("old", globex), ("new", initech)):
+        run(g.insert.text(text, source_id="crm", facts={"entities": people, "relations": [rel]}))
+    run(g.sources.retire("crm"))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
+
+
+@pytest.mark.parametrize("order", [("one", "two"), ("two", "one")])
+def test_withdrawing_what_max_count_and_the_judge_retired_brings_back_the_first_fact(order):
+    schema = Schema.model_validate(
+        {
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}, {"type": "LEFT"}],
+        }
+    )
+    g = fresh_graph("sources-judged-cap", contradiction="llm", llm=_Judge(), extraction="regex", schema=schema)
+    globex = {**WORKS, "to_entity": "company:globex"}
+    run(g.insert.facts({"entities": PEOPLE, "relations": [WORKS]}, event_time="2020-01-01"))
+    for source, rel, year in (("one", globex, 2021), ("two", {**globex, "type": "LEFT"}, 2022)):
+        facts = {"entities": PEOPLE, "relations": [rel]}
+        run(g.insert.text(f"note {source}", source_id=source, facts=facts, event_time=f"{year}-01-01"))
+    assert [r.type for r in run(g.relations.list()).items] == ["LEFT"]
+    for source in order:
+        run(g.sources.retire(source))
+    assert [r.to_entity for r in run(g.relations.list()).items] == ["company:acme"]
 
 
 def test_sources_erase_keeps_a_preference_context_and_previews_the_decisions_it_takes():

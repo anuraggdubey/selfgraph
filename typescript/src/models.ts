@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ValidationError } from "./errors.js";
 import { canonicalEntityId, entityId, normalizeRelType } from "./ids.js";
 import { comparePy, cpLen, isPlainObject, pyRepr, pyStrip } from "./internal/py.js";
-import { parseIso, toIso } from "./internal/time.js";
+import { epochMicros, parseIso, toIso } from "./internal/time.js";
 import { STANCES } from "./labels.js";
 import { Redactor } from "./redact.js";
 import {
@@ -109,6 +109,9 @@ const noControl = (label: string) =>
     return value;
   });
 
+export const QuoteAlignment = z.enum(["exact", "normalized"]);
+export type QuoteAlignment = z.output<typeof QuoteAlignment>;
+
 export interface Evidence {
   /** The source the fact was read from. */
   source_id: string;
@@ -124,6 +127,8 @@ export interface Evidence {
   end_offset: number | null;
   /** How sure the extractor was, from 0 to 1. */
   confidence: number | null;
+  /** How the quote matched the source text: exact, normalized when only case or whitespace differed, or null when it was not checked. */
+  alignment: QuoteAlignment | null;
 }
 
 export const EvidenceSchema = z.object({
@@ -134,6 +139,7 @@ export const EvidenceSchema = z.object({
   start_offset: optNumber,
   end_offset: optNumber,
   confidence: optNumber,
+  alignment: QuoteAlignment.nullable(),
 });
 
 export interface Entity {
@@ -536,6 +542,21 @@ export function noOutcomes(): Record<string, Record<Outcome, number>> {
   );
 }
 
+export interface HeldFact {
+  /** The kind of fact that was held. */
+  kind: "relation" | "preference" | "decision";
+  /** Why its quote failed the check. */
+  reason: "quote_missing" | "quote_too_short" | "quote_not_found";
+  /** The quote the model gave, if any. */
+  quote: string | null;
+  /** The fact as extracted, with entities by name. */
+  fact: JsonObject;
+  /** The source the fact was extracted from. */
+  source_id: string | null;
+  /** The chunk the fact was extracted from. */
+  chunk_id: string | null;
+}
+
 export interface InsertResult {
   /** The source the facts were read from, if any. */
   source_id: string | null;
@@ -553,6 +574,8 @@ export interface InsertResult {
   decisions: DecisionTrace[];
   /** What went wrong or was changed, with a code each. */
   warnings: InsertWarning[];
+  /** The extracted facts not written because their quote failed the check. */
+  held: HeldFact[];
   /** The entity merges entity resolution made. */
   merges: MergeRecord[];
   /** The engine that ran, by capability, such as extraction. */
@@ -765,6 +788,45 @@ export interface CypherResult {
   warnings: string[];
 }
 
+export const PlanNode = z.strictObject({ var: z.string(), type: optString });
+export type PlanNode = z.input<typeof PlanNode>;
+
+export const PlanRelation = z.strictObject({
+  var: z.string(),
+  from_node: z.string(),
+  to_node: z.string(),
+  type: optString,
+});
+export type PlanRelation = z.input<typeof PlanRelation>;
+
+export const PlanFilter = z.strictObject({
+  field: z.string(),
+  op: z.enum(["eq", "ne", "lt", "lte", "gt", "gte", "in", "starts_with"]).default("eq"),
+  value: z.custom<string | string[]>((value) => value !== undefined, { error: "field required" }),
+});
+export type PlanFilter = z.input<typeof PlanFilter>;
+
+export const PlanOrder = z.strictObject({ field: z.string(), descending: z.boolean().default(false) });
+export type PlanOrder = z.input<typeof PlanOrder>;
+
+export const QueryPlan = z.strictObject({
+  nodes: z.array(PlanNode),
+  relations: z.array(PlanRelation).default([]),
+  where: z.array(PlanFilter).default([]),
+  select: z.array(z.string()),
+  order_by: z.array(PlanOrder).default([]),
+  limit: z.custom<number>().default(50),
+});
+export type QueryPlan = DeepReadonly<z.input<typeof QueryPlan>>;
+export type ParsedQueryPlan = z.output<typeof QueryPlan>;
+
+export interface QueryResult {
+  columns: string[];
+  rows: CypherRow[];
+  query: string;
+  params: Record<string, unknown>;
+}
+
 const EntityInputObject = z.strictObject({
   id: optString,
   type: entityText,
@@ -801,6 +863,7 @@ export const EvidenceInput = z.strictObject({
     if (value !== null) requireUnit("evidence confidence", value, true);
     return value;
   }),
+  alignment: nullable(QuoteAlignment),
 });
 export type EvidenceInput = DeepReadonly<z.input<typeof EvidenceInput>>;
 export type ParsedEvidenceInput = z.output<typeof EvidenceInput>;
@@ -818,6 +881,10 @@ export const CertificationInput = z
   .transform((value) => {
     if (value.at === null) throw new ValidationError("certification at must be a datetime or ISO 8601 text");
     if (value.at.getTime() > Date.now()) throw new ValidationError("certification at must not be in the future");
+    if (value.until !== null && value.until.getTime() > Date.now())
+      throw new ValidationError("certification until must not be in the future");
+    if (value.until !== null && epochMicros(value.until) < epochMicros(value.at))
+      throw new ValidationError("certification until must not be before at");
     return value as typeof value & { at: Date };
   });
 export type CertificationInput = DeepReadonly<z.input<typeof CertificationInput>>;
@@ -966,10 +1033,10 @@ function requireProvider(config: { provider: string; base_url?: string | null })
   const provider = config.provider.toLowerCase();
   if (KNOWN_PROVIDERS.includes(provider) || config.base_url != null) return;
   const hint = didYouMean(suggestKey(provider, [...KNOWN_PROVIDERS].sort(comparePy), cpLen(provider) < 5 ? 1 : 2));
-  throw new ValidationError(`unknown LLM provider ${pyRepr(config.provider)}: use a supported provider${hint}`, {
-    code: "invalid_setting",
-    field: "provider",
-  });
+  throw new ValidationError(
+    `unknown LLM provider ${pyRepr(config.provider)}: use a supported provider, such as anthropic, gemini, ollama, or openai${hint}`,
+    { code: "invalid_setting", field: "provider" },
+  );
 }
 
 const MASK = "**********";
@@ -1220,9 +1287,33 @@ export interface PathResult {
 
 export interface TermCoverage {
   term: string;
-  status: "entity" | "type" | "definition" | "relation" | "property" | "passage" | "schema_only" | "missing";
+  status: "entity" | "type" | "definition" | "relation" | "property" | "passage" | "value" | "schema_only" | "missing";
   matches: string[];
   certified: boolean;
+}
+
+export interface MatchedValue {
+  term: string;
+  entity_id: string;
+  property: string;
+  value: string;
+}
+
+export interface MissingInformation {
+  reason: "no_terms" | "not_stored" | "schema_only" | "not_connected" | "hub_only" | "no_shared_passage";
+  terms: string[];
+}
+
+export interface AmbiguousEntity {
+  id: string;
+  name: string;
+  type: string;
+}
+
+export interface TermAmbiguity {
+  term: string;
+  count: number;
+  entities: AmbiguousEntity[];
 }
 
 export interface AnswerabilityReport {
@@ -1232,6 +1323,9 @@ export interface AnswerabilityReport {
   missing: string[];
   connected: boolean;
   hub_only: string[][];
+  matched_values: MatchedValue[];
+  missing_information: MissingInformation[];
+  ambiguities: TermAmbiguity[];
   /** Set when the check cannot rule out what embedding seeds would find. */
   note: string | null;
   truncated?: boolean;
@@ -1245,6 +1339,7 @@ export interface LintIssue {
     | "type_off_schema"
     | "missing_required_property"
     | "property_type_mismatch"
+    | "property_rule_violation"
     | "endpoint_type_violation"
     | "cardinality_violation"
     | "unresolved_placeholder"

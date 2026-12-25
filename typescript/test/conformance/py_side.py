@@ -43,9 +43,10 @@ from selfgraph import (
 from selfgraph._cypher_guard import lexical_problem
 from selfgraph._diagram import subgraph_dot, subgraph_mermaid
 from selfgraph._human import summary
-from selfgraph._install import _merge_toml, apply_changes, hook_block, merge_hook, plan_install
+from selfgraph._install import _merge_toml, apply_changes, hook_line, merge_hook, plan_install
 from selfgraph._ops import parse_interval, parse_time, store_schema, stored_schema
 from selfgraph._serde import json_iso
+from selfgraph._snapshot import with_source_evidence
 from selfgraph._telemetry import (
     ENTRYPOINTS,
     LLM_PROVIDERS,
@@ -121,6 +122,7 @@ from selfgraph.runtime import (
     SYNC_GLOBS,
     TOOL_PROFILES,
     GraphSettings,
+    _active_namespace,
     _build_llm,
     _falkor_credentials,
     _llm_concurrency,
@@ -141,7 +143,13 @@ from selfgraph.runtime import (
     sync_glob,
     to_jsonable,
 )
-from selfgraph.schema import PropertySpec, require_schema_not_older, validate_against_schema
+from selfgraph.schema import (
+    PropertySpec,
+    as_schema,
+    render_schema_catalog,
+    require_schema_not_older,
+    validate_against_schema,
+)
 from selfgraph.schema_codegen import check_generated_properties
 from selfgraph.stores._local import _write_node, node_port
 from selfgraph.stores.hydradb import _scoped_database
@@ -353,6 +361,49 @@ SCHEMA_SPEC = {
         {"type": "KNOWS", "aliases": ["is friends with"], "from": {"types": ["Person"]}, "to": {"types": ["Person"]}},
     ],
 }
+
+RULES_SPEC = {
+    "entities": [
+        {
+            "name": "Item",
+            "properties": [
+                {"name": "status", "enum": ["open", "it's done", "é"]},
+                {"name": "qty", "type": "integer", "minimum": 1.0, "maximum": 10},
+                {"name": "ratio", "type": "float", "minimum": -0.5, "maximum": 1e-7},
+                {"name": "zero", "type": "float", "minimum": -0.0},
+                {"name": "sku", "pattern": "[A-Z]{2,3}-\\d+"},
+            ],
+        },
+        {"name": "Part", "parent": "Item", "properties": [{"name": "qty", "type": "integer", "maximum": 5}]},
+    ],
+    "relations": [{"type": "HOLDS", "properties": [{"name": "since", "type": "integer", "minimum": 1900}]}],
+}
+
+RULES_CASES = [
+    ["Item", {"status": "é", "qty": 10, "ratio": -0.5, "zero": 0, "sku": "ABC-1"}],
+    ["Item", {"status": "shut", "qty": 0, "ratio": 0.1, "zero": -1e-7, "sku": "AB-1\n"}],
+    ["Item", {"status": 1, "qty": "3", "ratio": None, "sku": ""}],
+    ["Part", {"status": "shut", "qty": 6}],
+    ["Part", {"qty": 0}],
+]
+
+BAD_RULES = [
+    {"enum": []},
+    {"enum": ["a"], "type": "integer"},
+    {"minimum": 1},
+    {"pattern": "a", "type": "json"},
+    {"type": "float", "minimum": 2, "maximum": 1.5},
+    {"type": "float", "minimum": 1e300},
+    {"type": "float", "maximum": -(2**53)},
+    {"type": "float", "maximum": True},
+]
+
+PATTERNS = (
+    " . \\d+ \\w* [^a-c]{2} [\\d.\\-]{1,}/? a{0}b{1,2} [^@]+@[^@]+\\.\\w{2,} [\\]\\^]+ [a&|]+ [\\w\\-]+ .*.*.*! 💥? [é-ü] \\{\\}"
+    " ^a$ a|b (a) a** a+? a++ * [] [^] [a [z-a] [a--b] [a&&b] [a||b] [a~~b] [[a] a{3,1} a{,2} a{ a] \\s \\b \\1 \\- \\ [\\d-z]"
+    " a{12345} \\u0041 \\p{L} .{2,}\\w* " + "a" * 101
+)
+PATTERN_TEXTS = " a b bb bbb ab 0 ٣ 1.2-3 1/ dé 💥💥 💥 a@b.co ]^ a&| a_-1 xx! é \n \r \u2028 {} 1\n \ufeff"
 
 SCHEMA_CASES = [
     {
@@ -790,6 +841,10 @@ def mcp_read_only():
         "profiles": [[profile, names(False, profile), names(True, profile)] for profile in TOOL_PROFILES],
         "pinned": [[profile, names(False, profile, True), names(True, profile, True)] for profile in TOOL_PROFILES],
         "profile_settings": parsed(_tool_profile, (None, "", " ALL ", "Write", "everything", "\u0131", 3)),
+        "namespaces": parsed(
+            lambda source: _active_namespace(check_settings(GraphSettings(namespace_from=source))),
+            (None, "", "off", "branch", "worktree", "tag"),
+        ),
         "start_local_settings": parsed(
             _start_local, (None, True, "", " Volume ", "VOLUME\u0085", "off", "vol", "\u0131")
         ),
@@ -802,6 +857,7 @@ def mcp_read_only():
                 "run_cypher",
                 "upsert_facts",
                 "get_entity",
+                "retreive",
                 "nope",
             )
             for read_only in (False, True)
@@ -1173,6 +1229,40 @@ def generated_property_outcome(properties):
         return {"code": exc.code, "message": str(exc)}
 
 
+def property_rules():
+    """Check the value rules a schema property declares.
+
+    @return (dict): the parsed schema, the warnings per case, the prompt, the exports with what they drop, the error per invalid rule, and what each pattern accepts.
+    """
+
+    def rule_warnings(schema, etype, properties):
+        facts = Extraction.model_validate({"entities": [{"type": etype, "name": "x", "properties": properties}]})
+        return [{"code": w.code, "message": w.message} for w in validate_against_schema(facts, schema)]
+
+    def pattern_outcome(pattern):
+        spec = {"entities": [{"name": "T", "properties": [{"name": "p", "pattern": pattern}]}]}
+        error = unknown_key_error("schema", spec)
+        if error != "no error":
+            return error
+        return [text for text in PATTERN_TEXTS.split(" ") if not rule_warnings(as_schema(spec), "T", {"p": text})]
+
+    schema = as_schema(RULES_SPEC)
+    neo4j, neo4j_logs = captured_logs(schema.to_neo4j_ontology)
+    ossie, ossie_logs = captured_logs(schema.to_ossie)
+    return {
+        "schema": to_jsonable(schema),
+        "warnings": [rule_warnings(schema, etype, properties) for etype, properties in RULES_CASES],
+        "prompt": list(render_schema_catalog(schema)),
+        "neo4j": [to_jsonable(neo4j), neo4j_logs],
+        "ossie": [to_jsonable(ossie), ossie_logs],
+        "errors": [
+            unknown_key_error("schema", {"entities": [{"name": "T", "properties": [{"name": "p", **rule}]}]})
+            for rule in BAD_RULES
+        ],
+        "patterns": [pattern_outcome(pattern) for pattern in PATTERNS.split(" ")],
+    }
+
+
 def schema_warnings():
     """Validate each schema case and return its warnings as code and message pairs, plus unknown-key errors.
 
@@ -1343,6 +1433,7 @@ def schema_warnings():
                 {"relations": [{"type": "R", "certified": value}]},
             )
         ],
+        "property_rules": property_rules(),
         "schema_property_errors": [
             unknown_key_error("schema", spec)
             for spec in (
@@ -1658,7 +1749,7 @@ SYNC_GLOB_CASES = [
 CODE_LANGUAGE_NAMES = ["a.PY", "t.d.ts", "V.TSX", "k.cu", "m.Rb", "x.swift", "a.tar.gz", ".py", "Makefile", "s.css"]
 
 
-HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's", "level": ""}
+HOOK_SETTINGS = {"store": "kuzu", "uri": "code db.kuzu", "namespace": "it's\ntwo", "level": ""}
 HOOK_TEXTS = [
     None,
     "",
@@ -1670,23 +1761,25 @@ HOOK_TEXTS = [
 
 
 def code_hooks():
-    """Render code hook blocks and merge them into and out of hook scripts.
+    """Render code hook lines and merge them into and out of hook scripts.
 
-    @return (dict): the blocks per argument set, and each script merged with a block, a new block, and none.
+    @return (dict): the lines per argument set, and each script merged with a line, a new line, another working tree's line, and none.
     """
-    blocks = [
-        hook_block(["selfgraph"], {}, [], ""),
-        hook_block(["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "app/sub"),
-        hook_block(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "it's"),
-        hook_block(["selfgraph"], {}, ["src", "a b"], "app", True),
+    hooks = [
+        hook_line(["selfgraph"], {}, [], "/a b", ""),
+        hook_line(
+            ["npx", "--no", "@hydradb/selfgraph"], HOOK_SETTINGS, ["src", "a b", "-x", "caf\u00e9"], "/a b", "app/sub"
+        ),
+        hook_line(["/opt/my python/bin/python", "-m", "selfgraph"], {"namespace": "x"}, ["."], "/a", "it's"),
+        hook_line(["selfgraph"], {}, ["src", "a b"], "/it's", "app", True),
     ]
     merged = []
     for text in HOOK_TEXTS:
-        first = merge_hook(text, blocks[0], "hook")
-        second = merge_hook(first, blocks[1], "hook")
-        merged.append(
-            [first, second, *(merge_hook(t, b, "hook") for t, b in ((second, blocks[1]), (second, None), (text, None)))]
-        )
+        first = merge_hook(text, hooks[0], "/a b", "hook")
+        second = merge_hook(first, hooks[1], "/a b", "hook")
+        both = merge_hook(second, hooks[2], "/a", "hook")
+        rest = ((second, hooks[1]), (both, hooks[0]), (both, None), (second, None), (text, None))
+        merged.append([first, second, both, *(merge_hook(t, new, "/a b", "hook") for t, new in rest)])
     import tempfile
 
     with tempfile.TemporaryDirectory() as temp:
@@ -1827,7 +1920,7 @@ def code_hooks():
         install["private_rerun_logs"] = captured_logs(lambda: apply_changes(changes, dry_run=False))[1]
         rels = (".claude.json", ".codex/config.toml")
         install["private_modes"] = {rel: (home / rel).stat().st_mode & 0o777 for rel in rels}
-    return {"blocks": blocks, "merged": merged, "skill": skill, "install": install}
+    return {"lines": hooks, "merged": merged, "skill": skill, "install": install}
 
 
 def code_ignore():
@@ -3222,6 +3315,49 @@ async def sources_retire(graph):
             [r.revision, json_iso(r.event_time), json_iso(r.invalidated_at), r.invalidated_by] for r in restored
         ],
     }
+
+    class Judge:
+        async def generate(self, *, system, user, output):
+            return output(retired=[1])
+
+    judged = SelfGraph(
+        store=graph.store,
+        namespace=f"{graph.namespace}_judged_scheduled",
+        schema={
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}, {"type": "LEFT"}],
+        },
+        contradiction="llm",
+        llm=Judge(),
+        extraction="regex",
+    )
+    first = await judged.insert.facts(
+        {"entities": [*people, {"type": "Company", "name": "Initech"}], "relations": [works]},
+        source_id="wiki",
+        event_time="2020-01-01",
+    )
+    await judged.insert.text(
+        "Ann left Acme.", source_id="crm", facts={"relations": [{**works, "type": "LEFT"}]}, event_time="2022-01-01"
+    )
+    later = await judged.relations.create("person:ann", "WORKS_AT", "company:initech", event_time="2099-01-01")
+    withdrawn = await judged.sources.retire("crm", at="2024-01-01")
+    timed["judged_restore"] = {
+        "retired": withdrawn.source_diff.retired,
+        "timeline": [
+            sorted(r.id for r in (await judged.retrieve(entity_ids=["person:ann"], as_of=t)).subgraph.relations)
+            for t in ("2021-01-01", "2023-01-01", "2024-01-01", "2099-01-01")
+        ],
+        "before_known": sorted(
+            r.id
+            for r in (
+                await judged.retrieve(entity_ids=["person:ann"], as_of="2025-01-01", known_at=later.created_at)
+            ).subgraph.relations
+        ),
+        "versions": [
+            [r.revision, json_iso(r.event_time), json_iso(r.invalidated_at), r.invalidated_by]
+            for r in await judged.relations.versions(first.relations[0].id)
+        ],
+    }
     return {
         "scheduled": timed,
         "listed": listed,
@@ -3375,7 +3511,8 @@ def mcp_insert_reply():
     diff = {"kept": [f"r{i}" for i in range(60)], "added": ["r60"], "retired": []}
     codes = [{"code": f"c{i}", "message": ""} for i in range(53)]
     small = {"entities": ids[:2], "relations": [], "preferences": [], "decisions": [], "warnings": [], "merges": []}
-    long = {**small, "entities": ids, "relations": ids[:3], "warnings": warnings}
+    small["held"] = []
+    long = {**small, "entities": ids, "relations": ids[:3], "warnings": warnings, "held": [{"quote": None}] * 55}
     cases = [
         ({**small, "source_diff": None}, False),
         ({**long, "source_diff": diff}, False),
@@ -4213,7 +4350,8 @@ async def quotes_located(graph):
     """Insert texts with evidence quotes they hold in other case and spacing, more than once, or not at all.
 
     @param graph (SelfGraph): the graph whose store hosts the isolated cases.
-    @return (dict): per case, the warnings and the stored quote, chunk, and offsets.
+    @return (dict): per case, the warnings and the stored quote, chunk, offsets, and alignment, and under "extracted"
+        the prompt, the held facts, and the evidence of an extraction that asks for quotes.
     """
     ann, acme = {"type": "Person", "name": "Ann Lee"}, {"type": "Company", "name": "Acme"}
     cases = {
@@ -4237,8 +4375,35 @@ async def quotes_located(graph):
         [ev] = (await g.relations.evidence(result.relations[0].id)).items
         out[case] = {
             "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],
-            "evidence": [ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset],
+            "evidence": [ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset, ev.alignment],
         }
+    rel = {"from_entity": "Ann", "type": "WORKS_AT", "to_entity": "Acme"}
+    quotes = ["Ann works at Acme", "ann WORKS at acme", "Ann owns Acme", " An ", "", None, "Ann \ud800 Acme"]
+    replies = {
+        "relations": [{**rel, "type": f"R{i}", "quote": quote} for i, quote in enumerate(quotes)],
+        "preferences": [{"subject_entity": "Ann", "key": "k", "value_entity": "tea", "strength": "0.5"}],
+        "decisions": [{"title": "Go", "steps": [rel], "quote": "Ann works at Acme"}, {"title": "Stop", "steps": [rel]}],
+    }
+    prompts = []
+
+    class Client:
+        async def generate(self, *, system, user, output):
+            prompts.append(user)
+            return output.model_validate({name: replies.get(name, []) for name in output.model_fields})
+
+    tasks = {name: {"quotes": True} for name in replies}
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_quotes_extracted", llm=Client(), llm_tasks=tasks)
+    result = await g.insert.text("\U0001f680 Ann works at Acme.", source_id="extracted")
+    found = {rel.type: (await g.relations.evidence(rel.id)).items for rel in result.relations}
+    out["extracted"] = {
+        "prompts": sorted(prompts),
+        "held": [to_jsonable(held) for held in result.held],
+        "evidence": {
+            type_: [[ev.quote, ev.chunk_id, ev.start_offset, ev.end_offset, ev.alignment] for ev in items]
+            for type_, items in found.items()
+        },
+        "warnings": [w.code for w in result.warnings],
+    }
     return out
 
 
@@ -5075,14 +5240,17 @@ async def write(graph):
         source_id="follow-up",
     )
     out["retrieval_overflow"] = await overflow(graph)
+    out["answer_gaps"] = await answer_gaps(graph)
     out["retrieval_ppr_ties"] = await ppr_ties(graph)
     out["retrieval_seed_rank"] = await seed_rank(graph)
     out["navigation"] = await navigation(graph)
+    out["query_plans"] = await query_plans(graph)
     out["code_impact"] = await code_impact(graph)
     out["code_change_impact"] = await code_change_impact(graph)
     out["code_at_commit"] = await code_at_commit(graph)
     out["code_commits"] = await code_commits(graph)
     out["diagrams"] = await diagrams(graph)
+    out["refused_inputs"] = await refused_inputs(graph)
     out["retrieval_entity_ids"] = await retrieval_entity_ids(graph)
     out["citations"] = await citations(graph)
     out["unmerged_preference"] = await unmerged_preference(graph)
@@ -5164,6 +5332,7 @@ async def write(graph):
     out["vault_names"] = await vault_names(graph)
     out["export_facts"] = await export_round_trip(graph)
     out["snapshot"] = await snapshot_case(graph)
+    out["source_evidence"] = source_evidence_case()
     out["suggest_schema"] = await suggested_schemas(graph)
     try:
         await graph.insert.facts(
@@ -6393,6 +6562,27 @@ async def overflow(graph):
     return {"tight": tight.context, "full": full.context}
 
 
+async def answer_gaps(graph):
+    """Check questions over stored values, shared names, and terms the graph lacks.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): the reports.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_gaps")
+    values = {"desk": "Café north wing", "bio": "🚀" * 300 + " pilot", "motto": 'won\'t stop: 3.5% "analyses"'}
+    await g.entities.create("Ann Lee", "Person", properties=values)
+    await g.entities.create("Ann Wu", "Person", properties={"desk": "south wing", "floor": 3})
+    questions = (
+        "Which Ann has the cafe desk?",
+        "Which pilot sits in the south?",
+        "who is the",
+        "Is the analysis 3.5%?",
+    )
+    reports = [await g.check_answerable(q) for q in questions]
+    reports.append(await g.check_answerable("x", terms=["ann", "3", "churn", "wing"]))
+    return [r.model_dump() for r in reports]
+
+
 async def ppr_ties(graph):
     """Rank a seed with two mirrored halves by PageRank, where four entities share each level of mass.
 
@@ -6514,9 +6704,16 @@ async def rerank_tiers(graph):
     out["custom"] = (await custom.retrieve("Ann Paris")).context
     cited = await g.retrieve("Ann Paris", rerank="lexical", numbered=3)
     out["numbered"] = {"context": cited.context, "evidence": cited.evidence}
+    out["diverse"] = {
+        f"{tier} {weight}": (await g.retrieve("Ann Paris", rerank=tier, diversity=weight, budget_tokens=b)).context
+        for tier in ("off", "lexical", "embeddings")
+        for weight, b in ((0.3, 3000), (0.7, 3000), (1, 40))
+    }
     out["errors"] = [
         await error_of(custom.retrieve("Ann", rerank="embeddings")),
         await error_of(custom.retrieve("Ann", rerank="best")),
+        await error_of(custom.retrieve("Ann", diversity=1.5)),
+        await error_of(custom.retrieve("Ann", diversity="high")),
     ]
     return to_jsonable(out)
 
@@ -6620,6 +6817,26 @@ async def plural_seeds(graph):
             "context": result.context,
             "verdict": (await g.check_answerable(query)).verdict,
         }
+    return out
+
+
+async def query_plans(graph):
+    """Run the query plans of tests/fixtures/query-plans.json.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): each plan's columns, rows, and query, or its error.
+    """
+    path = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "query-plans.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_plan", schema=cases["schema"])
+    await g.insert.facts(cases["facts"])
+    out = []
+    for plan, _ in cases["plans"]:
+        try:
+            result = await g.query(plan)
+            out.append([result.columns, result.rows, result.query])
+        except ValidationError as exc:
+            out.append([exc.code, exc.field, str(exc)])
     return out
 
 
@@ -6772,6 +6989,8 @@ CHANGE_DECLS = [
     ("s.py", "helper.inner", 9, 10, ["total"]),
     ("s.py", "gone", 14, 16, []),
     ("a.py", "report", 4, 5, ["avg"]),
+    ("tests/a.py", "check", 1, 2, ["avg"]),
+    ("tests/a.py", "direct", 4, 5, ["total"]),
 ]
 CHANGE_DIFF = (
     "diff --git a/s.py b/s.py\n--- a/s.py\n+++ b/s.py\n@@ -1,3 +1,3 @@\n def total(xs):\n-    return sum(xs)\n"
@@ -6787,7 +7006,7 @@ async def code_change_impact(graph):
     @return (dict): the diff's and the ranges' results, and the errors.
     """
     g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_change")
-    for path in ("s.py", "a.py"):
+    for path in ("s.py", "a.py", "tests/a.py"):
         entities = [{"id": f"file:{path}", "type": "File", "name": path, "properties": {"path": path}}]
         relations = []
         for where, name, line, end, callees in CHANGE_DECLS:
@@ -6809,9 +7028,11 @@ async def code_change_impact(graph):
             "quoted": await g.code.change_impact('--- a/s.py\n+++ "b/caf\\303\\251 \\"x\\".py"\n@@ -1 +1 @@\n+z\n'),
             "diff": await g.code.change_impact(CHANGE_DIFF),
             "ranges": await g.code.change_impact(ranges, direction="out", max_depth=1, limit=1),
+            "tests": await g.code.change_impact(CHANGE_DIFF, tests=True, limit=1),
             "renamed": await g.code.change_impact("diff --git a/s.py b/a.py\nrename from s.py\nrename to a.py\n"),
             "errors": [
                 await error_of(g.code.change_impact(3)),
+                await error_of(g.code.change_impact(CHANGE_DIFF, tests=1)),
                 await error_of(g.code.change_impact({"a.py": "1-2"})),
                 await error_of(g.code.change_impact({"a.py": [[2, 1]]})),
                 await error_of(g.code.change_impact(CHANGE_DIFF, limit=0)),
@@ -7093,6 +7314,32 @@ async def duplicate_groups(graph):
     )
 
 
+async def refused_inputs(graph):
+    """Refuse a wrong certification end, diagram value, and prune schedule, and name what a preference is about.
+
+    @param graph (SelfGraph): the conformance graph, whose store holds a separate namespace for this case.
+    @return (list): the errors, then the context.
+    """
+    g = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_refused")
+
+    async def later(call):
+        return call()
+
+    def ended(until):
+        certified = [{"by": "ann", "at": "2024-01-01T00:00:00Z", "until": until}]
+        return {"relations": [{"from_entity": "t:a", "type": "R", "to_entity": "t:b", "certifications": certified}]}
+
+    out = [await error_of(g.insert.facts(ended(until))) for until in ("2999-01-01", "2023-01-01")]
+    out.append(await error_of(later(lambda: neighbors_mermaid([]))))
+    for prune in ('{"min_relevance": 5}', '{"older_than": "2s"}', '{"orphaned": true, "max_delete": -1}'):
+        out.append(await error_of(later(lambda text=prune: mcp_server._schedule(GraphSettings(), "1h", text))))
+    out.append(await error_of(later(lambda: mcp_server._http_options("127.0.0.1", 8765, "t" + chr(0xF6)))))
+    for name in ("Ana", "Bun", "Atlas"):
+        await g.entities.create(name, "T")
+    await g.preferences.create("t:ana", "tool", "t:bun", about_entity="t:atlas")
+    return [*out, (await g.retrieve("Ana")).context]
+
+
 async def diagrams(graph):
     """Render neighbors and paths with special characters, astral and private-use ids, and a newline as Mermaid and DOT.
 
@@ -7303,6 +7550,8 @@ async def entity_lookup(graph):
         ("Jonathan Smithers", "Person", []),
         ("Project 12", "Project", []),
         ("Acme Inc", "Company", []),
+        ("Zeta\u200bCorp", "Company", ["Ze\u3164ta"]),
+        ("Austria", "Place", []),
         ("Gone", "Thing", ["Ann"]),
     ]:
         await g.entities.create(name, etype, aliases=aliases)
@@ -7329,6 +7578,8 @@ async def entity_lookup(graph):
                 found(await g.entities.find("Jonathon Smithers")),
                 found(await g.entities.find("Jonathon Smithers", fuzzy=True)),
                 found(await g.entities.find("Project 13", fuzzy=True)),
+                found(await g.entities.find("Australia", fuzzy=True)),
+                found(await g.entities.find("Austrai", fuzzy=True)),
                 found(await g.entities.find("ann", fuzzy=True, type="Company")),
                 found(await g.entities.find(external_id={"crm": "42"})),
                 found(await g.entities.find(external_id={"crm": "42"}, type="person", limit=1)),
@@ -7336,6 +7587,7 @@ async def entity_lookup(graph):
                 found(await g.entities.find(None, external_id={"github": "ann"})),
             ],
             "full": await g.entities.find("Ann Lee"),
+            "cleaned": (await g.entities.list(name="ZetaCorp")).items,
             "errors": [
                 await error_of(g.entities.find(" ")),
                 await error_of(g.entities.find("ann", limit=0)),
@@ -7480,6 +7732,46 @@ async def export_round_trip(graph):
     return to_jsonable({"first": first, "second": await back.export_facts()})
 
 
+def source_evidence_case():
+    """Add the evidence of 0.3.0 rows: an edited source, a value another source names, and a stamp two versions share.
+
+    @return (list[dict]): the rows after the given ones.
+    """
+    rows = [{"kind": "snapshot", "version": 1, "namespace": "default"}]
+
+    def node(label, **props):
+        rows.append({"kind": "node", "label": label, "props": props})
+
+    for vid, source, at, by in (
+        ("sv:1", "a", "t1", "sv:2"),
+        ("sv:2", "a", "t2", None),
+        ("sv:3", "b", "t3", None),
+        ("sv:4", "c", "t4", None),
+        ("sv:5", "d", "t4", None),
+    ):
+        node("SourceVersion", id=vid, source_id=source, created_at=at, replaced_by=by)
+    for target, vid in (("person:ann", 1), ("tool:vim", 1), ("person:ann", 2), ("tool:vim", 2), ("person:bob", 3)):
+        node("Evidence", id=f"evidence:{target}{vid}", target_id=target, source_version=f"sv:{vid}")
+    for vid in (2, 3):
+        node("Evidence", id=f"evidence:nano{vid}", target_id="tool:nano", source_version=f"sv:{vid}")
+    node("Evidence", id="evidence:ann3", target_id="person:ann", source_version="sv:3")
+    for did, actor, at in (("decision:1", "person:ann", "t1"), ("decision:2", None, "t1"), ("decision:3", None, "t4")):
+        node("DecisionTrace", id=did, actor_entity=actor, outcome_entity=None, created_at=at)
+    node("DecisionTrace", id="decision:4", actor_entity=None, outcome_entity=None, created_at="t1", updated_at="t3")
+    node("DecisionTrace", id="decision:5", actor_entity="person:ann", outcome_entity=None, created_at="t3")
+    for pid, value, at in (("vim", "vim", "t1"), ("nano", "nano", "t1"), ("hand", "vim", "t9")):
+        props = {"id": f"preference:{pid}", "subject_entity": "person:ann", "created_at": at}
+        ends = {
+            "from_label": "Profile",
+            "from_id": "profile:person:ann",
+            "to_label": "Entity",
+            "to_id": f"tool:{value}",
+        }
+        rows.append({"kind": "edge", "type": "PREFERS", **ends, "props": props})
+    counts = {"nodes": sum(r["kind"] == "node" for r in rows), "edges": 3}
+    return with_source_evidence([*rows, {"kind": "end", **counts}])[len(rows) :]
+
+
 async def snapshot_case(graph):
     """List the export case's snapshot rows by kind and label or type, its drop dry run, and bad inputs' errors.
 
@@ -7531,12 +7823,15 @@ async def suggested_schemas(graph):
             "plain": await g.suggest_schema(),
             "min_count": await g.suggest_schema(min_count=2),
             "extend": await extended.suggest_schema(extend=True),
+            "counts": await g.suggest_schema(counts=True),
+            "extend_counts": await extended.suggest_schema(extend=True, counts=True),
             "neo4j": (await extended.suggest_schema()).to_neo4j_ontology(),
             "errors": [
                 await error_of(g.suggest_schema(extend=True)),
                 await error_of(g.suggest_schema(min_count=0)),
                 await error_of(g.suggest_schema(min_count="2")),
                 await error_of(g.suggest_schema(extend="yes")),
+                await error_of(g.suggest_schema(counts="yes")),
             ],
         }
     )

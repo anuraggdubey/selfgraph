@@ -2,10 +2,12 @@ import { expect, it, vi } from "vitest";
 
 import {
   decisionId,
+  type LLMClient,
   NotFoundError,
   preferenceId,
   type RetrieveOptions,
   relationId,
+  type Schema,
   ValidationError,
 } from "../src/index.js";
 import { quoteCheck } from "../src/provenance.js";
@@ -18,6 +20,10 @@ const PEOPLE = [
 ];
 const WORKS = { from_entity: "person:ann", type: "WORKS_AT", to_entity: "company:acme" };
 const ADVISES = { from_entity: "person:ann", type: "ADVISES", to_entity: "company:globex" };
+
+const JUDGE: LLMClient = {
+  generate: async (args) => args.output.parse({ retired: [1] }),
+};
 
 const FIRST_DRAFT =
   "Ann works at Acme. Ann advises Globex. Ann founded Initech. Ann left Umbrella in the spring of 2019. " +
@@ -37,7 +43,7 @@ const quoting = (quotes: Record<string, string>, source_id = "memo") => ({
 
 const drifts = (text: string, quote: string, start_offset: number | null, end_offset: number | null) => {
   const evidence = { source_id: "memo", source_version: "", chunk_id: null, quote, start_offset, end_offset };
-  const found = quoteCheck("memo", text, [["relation:a", { ...evidence, confidence: null }]]);
+  const found = quoteCheck("memo", text, [["relation:a", { ...evidence, confidence: null, alignment: null }]]);
   return found.drifted.map((d) => d.status);
 };
 
@@ -317,6 +323,20 @@ function suite(spec: StoreSpec): void {
     await expect(g.sources.erase("wiki", { dry_run: "yes" as never })).rejects.toThrow("dry_run must be a boolean");
   });
 
+  it("keeps an alias another source spells with an invisible character", async () => {
+    const g = open();
+    await g.entities.create("Acme", "Company");
+    for (const [source_id, alias] of [
+      ["plain", "Zeta"],
+      ["hidden", "Ze\u200bta"],
+    ] as const)
+      await g.insert.facts({ entities: [{ type: "Company", name: "Acme", aliases: [alias] }] }, { source_id });
+    await g.sources.erase("plain");
+    expect((await g.entities.get("company:acme"))!.aliases).toEqual(["Zeta"]);
+    await g.sources.erase("hidden");
+    expect((await g.entities.get("company:acme"))!.aliases).toEqual([]);
+  });
+
   it("takes back the values only the erased source wrote", async () => {
     const g = open();
     const secret = "SSN-987-65-4321";
@@ -394,6 +414,134 @@ function suite(spec: StoreSpec): void {
     expect([current.is_current, current.event_time!.toISOString().slice(0, 10)]).toEqual([true, "2020-01-01"]);
     const seen = (await g.retrieve(null, { entity_ids: ["person:ann"], as_of: "2023-06-01" })).subgraph.relations;
     expect(seen.map((r) => r.id)).toEqual([acme]);
+  });
+
+  it("brings back what the judge retired for a withdrawn source", async () => {
+    for (const how of ["retire", "erase", "replace", "sync"] as const) {
+      for (const order of [["one", "two"] as const, ["two", "one"] as const]) {
+        const g = open({ contradiction: "llm", llm: JUDGE, extraction: "regex" });
+        const [globex, initech] = ["globex", "initech"].map((name) => ({ ...WORKS, to_entity: `company:${name}` }));
+        const people = [...PEOPLE, { type: "Company", name: "Initech" }];
+        await g.insert.facts({ entities: people, relations: [WORKS] }, { event_time: "2020-01-01" });
+        for (const [source, rel, year] of [
+          ["one", globex!, 2022],
+          ["two", initech!, 2023],
+        ] as const) {
+          const facts = { entities: people, relations: [rel] };
+          await g.insert.text(`note ${source}`, { source_id: source, facts, event_time: `${year}-01-01` });
+        }
+        const jobs = async () => (await g.relations.list()).items.map((r) => r.to_entity);
+        expect(await jobs()).toEqual(["company:initech"]);
+
+        const withdraw = async (source: string): Promise<number | null> => {
+          if (how === "erase") return (await g.sources.erase(source)).restored_relations;
+          if (how === "retire") await g.sources.retire(source);
+          else if (how === "sync") await g.insert.sync({ [source]: "" });
+          else await g.insert.text("nothing", { source_id: source, replace_source: true, facts: {} });
+          return null;
+        };
+
+        await withdraw(order[0]);
+        expect(await jobs()).toEqual([order[0] === "one" ? "company:initech" : "company:globex"]);
+        const restored = await withdraw(order[1]);
+        const items = (await g.relations.list()).items;
+        const id = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+        expect(items.map((r) => [r.id, r.revision, r.invalidated_by])).toEqual([[id, 2, null]]);
+        if (how === "erase") {
+          expect([items[0]!.event_time!.getUTCFullYear(), restored]).toEqual([2020, 1]);
+        } else {
+          const rival = order[1] === "two" ? initech! : globex!;
+          const [gone] = await g.relations.versions(relationId(rival.from_entity, rival.type, rival.to_entity));
+          expect(items[0]!.event_time).toEqual(gone!.invalidated_at);
+        }
+      }
+    }
+  });
+
+  it("brings back only what is still stated when a source is withdrawn", async () => {
+    const g = open({ contradiction: "llm", llm: JUDGE, extraction: "regex" });
+    const people = [...PEOPLE, { type: "Company", name: "Initech" }];
+    await g.insert.facts({ entities: people, relations: [WORKS] });
+    for (const [text, to_entity] of [
+      ["old", "company:globex"],
+      ["new", "company:initech"],
+    ] as const) {
+      const facts = { entities: people, relations: [{ ...WORKS, to_entity }] };
+      await g.insert.text(text, { source_id: "crm", facts });
+    }
+    await g.sources.retire("crm");
+    expect((await g.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:acme"]);
+  });
+
+  it("restores a judged fact only until its scheduled successor when retiring its source", async () => {
+    const schema: Schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }, { type: "LEFT" }],
+    };
+    const g = open({ contradiction: "llm", llm: JUDGE, extraction: "regex", schema });
+    const people = [...PEOPLE, { type: "Company", name: "Initech" }];
+    const first = (
+      await g.insert.facts({ entities: people, relations: [WORKS] }, { source_id: "wiki", event_time: "2020-01-01" })
+    ).relations[0]!;
+    const invalidator = (
+      await g.insert.text("Ann left Acme.", {
+        source_id: "crm",
+        facts: { relations: [{ ...WORKS, type: "LEFT" }] },
+        event_time: "2022-01-01",
+      })
+    ).relations[0]!;
+    expect((await g.relations.versions(first.id))[0]!.invalidated_by).toBe(invalidator.id);
+    const later = await g.relations.create("person:ann", "WORKS_AT", "company:initech", { event_time: "2099-01-01" });
+    const at = new Date("2024-01-01T00:00:00Z");
+    const related = async (as_of: string, when: RetrieveOptions = {}) =>
+      (await g.retrieve(null, { entity_ids: ["person:ann"], as_of, ...when })).subgraph.relations
+        .map((r) => r.id)
+        .sort();
+
+    expect(await related("2023-01-01")).toEqual([invalidator.id]);
+    expect((await g.sources.retire("crm", { at })).source_diff.retired).toEqual([invalidator.id]);
+    expect(await related("2021-01-01")).toEqual([first.id]);
+    expect(await related("2023-01-01")).toEqual([invalidator.id]);
+    expect(await related("2024-01-01")).toEqual([first.id]);
+    expect(await related("2098-12-31")).toEqual([first.id]);
+    expect(await related("2099-01-01")).toEqual([later.id]);
+    expect(await related("2025-01-01", { known_at: later.created_at })).toEqual([invalidator.id]);
+    const [restored, original] = await g.relations.versions(first.id);
+    expect([restored!.event_time, restored!.invalidated_at, restored!.invalidated_by]).toEqual([
+      at,
+      later.event_time,
+      later.id,
+    ]);
+    expect([original!.event_time, original!.invalidated_at, original!.invalidated_by]).toEqual([
+      first.event_time,
+      invalidator.event_time,
+      invalidator.id,
+    ]);
+  });
+
+  it("brings back the first fact once max_count and the judge no longer retire it", async () => {
+    const schema: Schema = {
+      entities: [{ name: "Person" }, { name: "Company" }],
+      relations: [{ type: "WORKS_AT", from: { types: ["Person"], max_count: 1 } }, { type: "LEFT" }],
+    };
+    for (const order of [
+      ["one", "two"],
+      ["two", "one"],
+    ]) {
+      const g = open({ contradiction: "llm", llm: JUDGE, extraction: "regex", schema });
+      const globex = { ...WORKS, to_entity: "company:globex" };
+      await g.insert.facts({ entities: PEOPLE, relations: [WORKS] }, { event_time: "2020-01-01" });
+      for (const [source, rel, year] of [
+        ["one", globex, 2021],
+        ["two", { ...globex, type: "LEFT" }, 2022],
+      ] as const) {
+        const facts = { entities: PEOPLE, relations: [rel] };
+        await g.insert.text(`note ${source}`, { source_id: source, facts, event_time: `${year}-01-01` });
+      }
+      expect((await g.relations.list()).items.map((r) => r.type)).toEqual(["LEFT"]);
+      for (const source of order) await g.sources.retire(source);
+      expect((await g.relations.list()).items.map((r) => r.to_entity)).toEqual(["company:acme"]);
+    }
   });
 
   it("keeps a preference context and previews the decisions an erase takes", async () => {

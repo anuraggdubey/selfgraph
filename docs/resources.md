@@ -112,8 +112,9 @@ still applies. An id without a non-empty prefix and slug is rejected.
 A derived entity id slugs both the type and name:
 
 - format characters dropped from the name, such as zero-width spaces, the BOM,
-  and the Mongolian free variation selectors U+180B to U+180F, so `Alice` with
-  an invisible character inside still gets `person:alice`;
+  the Mongolian free variation selectors U+180B to U+180F, the Hangul fillers,
+  and the combining grapheme joiner, so `Alice` with an invisible character
+  inside still gets `person:alice`;
 - the type lowercased and stripped, then NFC-normalized, since lowercasing `İ`
   gives `i` and a combining dot that can land out of order;
 - the name stripped, NFKC-normalized, and casefolded, with `İ` folded to `i`,
@@ -246,11 +247,12 @@ raises `ValidationError`.
 | `properties`, `remove_properties` | Merge into or remove from the stored properties. The entity keeps the properties it replaced, with when they ended, so `as_of` and `known_at` reads show the properties stored then. |
 | `external_ids` | Merges into the stored external ids. A blank key or value raises `ValidationError`. |
 
-Aliases are cleaned like names (trimmed, NFC-normalized) before they are stored
-or compared, so `" Other"` is stored as `Other`. `remove_aliases` is cleaned the
-same way. Inserts, `create`, and `update` silently drop a blank alias, or one
-equal to the entity's name ignoring case. That includes a rename to one of its
-aliases.
+Aliases are cleaned like names (trimmed, NFC-normalized, and without invisible
+characters that never change how a name reads, such as zero-width spaces, soft
+hyphens, and the Hangul filler U+3164) before they are stored or compared, so
+`" Other"` is stored as `Other`. `remove_aliases` is cleaned the same way.
+Inserts, `create`, and `update` silently drop a blank alias, or one equal to the
+entity's name ignoring case. That includes a rename to one of its aliases.
 
 ### Changing an entity's type
 
@@ -307,6 +309,7 @@ relation removed with an entity, and `maintenance.prune`.
   displaces it, so they never name a deleted relation.
 - A retirement by the [LLM judge](schema.md#llm-judged-contradictions) or by
   [`replace_source`](inserting.md#replacing-a-source) is left as it is.
+  `sources.retire` and `sources.erase` do bring back what the judge retired.
 - The deleted relation loses every version, so no `known_at` read shows it.
   Other relations keep their older versions, so a `known_at` read from before
   the delete still shows a restored relation retired. If B superseded A and B is
@@ -617,7 +620,8 @@ await graph.sources.erase("crm-export-2024")
   versions, and every entity whose evidence all comes from it and that no kept
   relation, preference, or decision references. A decision that uses a deleted
   relation as a step goes with it, as in `relations.delete`, and is listed in
-  `erased`. A relation that a deleted one had superseded under `max_count`
+  `erased`. A relation that a deleted one had superseded under `max_count`, or
+  that the [LLM judge](schema.md#llm-judged-contradictions) retired for it,
   comes back from its own start, as in `relations.delete`, and counts in
   `restored_relations`. An entity made with `entities.create` is never deleted, even when
   this source was its only mention: erase removes only what the source wrote,
