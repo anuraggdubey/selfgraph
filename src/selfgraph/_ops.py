@@ -6076,7 +6076,8 @@ async def _revision_to_correct(
             raise
         await runner.lock_node(ns, *lock_on(newest))
         if version_of(by).invalidated_by != oid and not (
-            kind == "preference" and await _pending_preference_correction(runner, ns, newest, when, revision)
+            kind == "preference"
+            and await _pending_preference_correction(runner, ns, cast(Preference, newest), when, revision)
         ):
             raise
         current = newest
