@@ -3098,7 +3098,60 @@ async def sources_retire(graph):
         await g.sources.retire("nope")
     except NotFoundError as exc:
         error = [exc.code, str(exc).replace(g.namespace, "NS")]
+    scheduled = SelfGraph(
+        store=graph.store,
+        namespace=f"{graph.namespace}_scheduled_source",
+        schema={
+            "entities": [{"name": "Person"}, {"name": "Company"}],
+            "relations": [{"type": "WORKS_AT", "from": {"types": ["Person"], "max_count": 1}}],
+        },
+        contradiction="supersede",
+    )
+    liked = {
+        "subject_entity": "person:ann",
+        "key": "company",
+        "value_entity": "company:acme",
+        "event_time": "2020-01-01",
+    }
+    first = await scheduled.insert.facts(
+        {
+            "entities": [*people, {"type": "Company", "name": "Globex"}],
+            "relations": [{**works, "event_time": "2020-01-01"}],
+            "preferences": [liked],
+        },
+        source_id="crm",
+    )
+    later = await scheduled.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2099-01-01")
+    opposite = await scheduled.preferences.create(
+        "person:ann", "company", "company:acme", stance="disinterest", event_time="2099-01-01"
+    )
+    removed = await scheduled.sources.retire("crm", at="2024-01-01")
+    rid, pid = first.relations[0].id, first.preferences[0].id
+    latest_rel = (await scheduled.relations.versions(rid))[0]
+    latest_pref = (await scheduled.preferences.versions(pid))[0]
+    timed = {
+        "retired": removed.source_diff.retired,
+        "warnings": [w.code for w in removed.warnings],
+        "now": [(await scheduled.relations.get(rid)) is None, (await scheduled.preferences.get(pid)) is None],
+        "past": [
+            (await scheduled.relations.get(rid, as_of="2023-01-01")).id,
+            (await scheduled.preferences.get(pid, as_of="2023-01-01")).id,
+        ],
+        "before_known": [
+            (await scheduled.relations.get(rid, as_of="2025-01-01", known_at=opposite.created_at)).id,
+            (await scheduled.preferences.get(pid, as_of="2025-01-01", known_at=opposite.created_at)).id,
+        ],
+        "later": [
+            (await scheduled.relations.get(later.id, as_of="2099-01-01")).id,
+            (await scheduled.preferences.get(opposite.id, as_of="2099-01-01")).id,
+        ],
+        "ended": [
+            [latest_rel.revision, json_iso(latest_rel.invalidated_at)],
+            [latest_pref.revision, json_iso(latest_pref.invalidated_at)],
+        ],
+    }
     return {
+        "scheduled": timed,
         "listed": listed,
         "retired": result.source_diff.retired,
         "warnings": [[w.code, w.source_id, w.message] for w in result.warnings],

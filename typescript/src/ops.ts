@@ -4139,11 +4139,11 @@ export async function requireMaxCount(
 }
 
 /**
- * Mark a relation version as no longer current because a newer relation superseded it.
+ * Mark a relation or preference version as no longer current.
  *
  * @param edge (EdgeRow): the edge row, current or already retired.
- * @param by (string | null): the id of the relation that superseded it, or null when relations.end ended it.
- * @param at (Date): the superseding relation's effective time.
+ * @param by (string | null): the relation, preference, or source version that superseded it, or null for an explicit end.
+ * @param at (Date): when the version ceased to be valid.
  * @param known (Date): when the retirement is written, for reads with known_at.
  * @param inPlace (boolean): rewrite an already retired version under its own revision instead of adding one.
  * @return (EdgeRow): the edge row with its version retired.
@@ -7976,36 +7976,45 @@ async function supersedeSource(
       }
       continue;
     }
-    const edge = await runner.getCurrentEdge(ns, rid);
-    if (edge !== null && isPreferenceType(edge.type)) {
-      await schedule(runner, ns, [{ id: rid, ...ended }]);
-      await runner.updateCurrentEdge(ns, rid, { is_current: false, ...ended });
-      warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
-      stances.push(edge);
-      continue;
-    }
-    if (edge === null) {
-      const lower = rid.toLowerCase();
-      if (lower.startsWith("relation:") || lower.startsWith("preference:")) {
-        const newest = newestEdge(
-          await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
-        );
-        if (newest !== null && !newest.props.is_current && newest.props.invalidated_by === by) {
-          if (restated && wasCurrent) {
-            if (!isRelationType(newest.type)) continue;
-            const displaced = await retiredBy(runner, ns, [newest], new Set([rid]));
-            const ids = displaced.map((rival) => idOf(rival.props));
-            if (ids.length === 0 || (await statedElsewhere(runner, ns, sourceId, ids)).size === 0) continue;
-          }
-          if (isPreferenceType(newest.type)) {
-            warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
-            stances.push(newest);
-          } else {
-            retired.push(rid);
-            warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
-          }
+    let edge = await runner.getCurrentEdge(ns, rid);
+    const lower = rid.toLowerCase();
+    if (edge === null && (lower.startsWith("relation:") || lower.startsWith("preference:"))) {
+      const newest = newestEdge(
+        await typedEdgeVersions(runner, ns, rid, (t) => isRelationType(t) || isPreferenceType(t)),
+      );
+      const end = fromIso(newest?.props.invalidated_at);
+      if (newest !== null && !newest.props.is_current && end !== null && epochMicros(end) > epochMicros(at)) {
+        edge = newest;
+      } else if (newest !== null && !newest.props.is_current && newest.props.invalidated_by === by) {
+        if (restated && wasCurrent) {
+          if (!isRelationType(newest.type)) continue;
+          const displaced = await retiredBy(runner, ns, [newest], new Set([rid]));
+          const ids = displaced.map((rival) => idOf(rival.props));
+          if (ids.length === 0 || (await statedElsewhere(runner, ns, sourceId, ids)).size === 0) continue;
+        }
+        if (isPreferenceType(newest.type)) {
+          warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
+          stances.push(newest);
+        } else {
+          retired.push(rid);
+          warnings.push(insertWarning("fact_retired_by_source", `relation ${rid} was retired: ${reason}`));
         }
       }
+    }
+    if (edge === null) continue;
+    if (isPreferenceType(edge.type)) {
+      const gone = retiredEdge(edge, by, at, known);
+      if (edge.props.is_current) {
+        await schedule(runner, ns, [{ id: rid, ...ended }]);
+        await runner.updateCurrentEdge(ns, rid, { is_current: false, ...ended });
+      } else {
+        const rows: EdgeWrite[] = [[gone.type, gone.from_id, gone.to_id, gone.props]];
+        precheckEdges(runner, ns, L_PROFILE, L_ENTITY, rows);
+        await schedule(runner, ns, [gone.props]);
+        await runner.createEdges(ns, L_PROFILE, L_ENTITY, rows);
+      }
+      warnings.push(insertWarning("fact_retired_by_source", `preference ${rid} was retired: ${reason}`));
+      stances.push(gone);
       continue;
     }
     if (!isRelationType(edge.type)) continue;

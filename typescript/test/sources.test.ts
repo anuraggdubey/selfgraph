@@ -56,6 +56,65 @@ function suite(spec: StoreSpec): void {
     expect([again.source_diff.retired, again.warnings]).toEqual([[], []]);
   });
 
+  it("shortens a scheduled relation end when retiring its last source", async () => {
+    for (const shared of [false, true]) {
+      const g = open({ schema: SINGLE_EMPLOYER, contradiction: "supersede" });
+      const works = { ...WORKS, event_time: "2020-01-01" };
+      await g.insert.facts({ entities: PEOPLE, relations: [works] }, { source_id: "crm" });
+      if (shared) await g.insert.facts({ relations: [works] }, { source_id: "wiki" });
+      const later = await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: "2099-01-01" });
+      const rid = relationId(WORKS.from_entity, WORKS.type, WORKS.to_entity);
+      expect((await g.relations.get(rid))!.invalidated_by).toBe(later.id);
+      const at = new Date("2024-01-01T00:00:00Z");
+      const result = await g.sources.retire("crm", { at });
+      expect(result.source_diff.retired).toEqual(shared ? [] : [rid]);
+      expect(result.warnings.map((w) => w.code)).toEqual(shared ? [] : ["fact_retired_by_source"]);
+      expect((await g.sources.get("crm"))!.retired_at).toEqual(at);
+      expect((await g.retrieve("Ann")).subgraph.relations.map((r) => r.id).sort()).toEqual(shared ? [rid] : []);
+      expect((await g.relations.get(rid)) !== null).toBe(shared);
+      expect((await g.relations.get(rid, { as_of: "2023-01-01" }))!.id).toBe(rid);
+      expect((await g.relations.get(rid, { as_of: "2025-01-01", known_at: later.created_at }))!.id).toBe(rid);
+      expect((await g.relations.get(later.id, { as_of: "2099-01-01" }))!.id).toBe(later.id);
+      const newest = (await g.relations.versions(rid))[0]!;
+      expect(newest.invalidated_at).toEqual(shared ? later.event_time : at);
+      expect((await g.sources.retire("crm")).source_diff.retired).toEqual([]);
+    }
+  });
+
+  it("shortens a scheduled preference end when retiring its last source", async () => {
+    for (const shared of [false, true]) {
+      const g = open();
+      const liked = {
+        subject_entity: "person:ann",
+        key: "company",
+        value_entity: "company:acme",
+        event_time: "2020-01-01",
+      };
+      const first = (await g.insert.facts({ entities: PEOPLE, preferences: [liked] }, { source_id: "crm" }))
+        .preferences[0]!;
+      if (shared) await g.insert.facts({ preferences: [liked] }, { source_id: "wiki" });
+      const later = await g.preferences.create("person:ann", "company", "company:acme", {
+        stance: "disinterest",
+        event_time: "2099-01-01",
+      });
+      expect((await g.preferences.get(first.id))!.invalidated_by).toBe(later.id);
+      const at = new Date("2024-01-01T00:00:00Z");
+      const result = await g.sources.retire("crm", { at });
+      expect(result.source_diff.retired).toEqual([]);
+      expect(result.warnings.map((w) => w.code)).toEqual(shared ? [] : ["fact_retired_by_source"]);
+      expect((await g.preferences.list()).items.map((p) => p.id)).toEqual(shared ? [first.id] : []);
+      expect((await g.preferences.get(first.id)) !== null).toBe(shared);
+      expect((await g.preferences.get(first.id, { as_of: "2023-01-01" }))!.id).toBe(first.id);
+      expect((await g.preferences.get(first.id, { as_of: "2025-01-01", known_at: later.created_at }))!.id).toBe(
+        first.id,
+      );
+      expect((await g.preferences.get(later.id, { as_of: "2099-01-01" }))!.id).toBe(later.id);
+      const newest = (await g.preferences.versions(first.id))[0]!;
+      expect(newest.invalidated_at).toEqual(shared ? later.event_time : at);
+      expect((await g.sources.retire("crm")).warnings).toEqual([]);
+    }
+  });
+
   it("erases what only one source backs, with a dry run first", async () => {
     const g = open();
     const liked = { subject_entity: "person:ann", key: "company", value_entity: "company:globex" };

@@ -47,6 +47,61 @@ def test_sources_list_get_and_retire_what_one_source_wrote():
     assert (again.source_diff.retired, again.warnings) == ([], [])
 
 
+def test_sources_retire_shortens_a_scheduled_relation_end():
+    for shared in (False, True):
+        g = fresh_graph("sources-scheduled", schema=WORKS_AT_SPEC, contradiction="supersede")
+        works = {**WORKS, "event_time": "2020-01-01"}
+        run(g.insert.facts({"entities": PEOPLE, "relations": [works]}, source_id="crm"))
+        if shared:
+            run(g.insert.facts({"relations": [works]}, source_id="wiki"))
+        later = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time="2099-01-01"))
+        rid = relation_id(**WORKS)
+        assert run(g.relations.get(rid)).invalidated_by == later.id
+        at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        result = run(g.sources.retire("crm", at=at))
+        assert result.source_diff.retired == ([] if shared else [rid])
+        assert [w.code for w in result.warnings] == ([] if shared else ["fact_retired_by_source"])
+        assert run(g.sources.get("crm")).retired_at == at
+        assert sorted(r.id for r in run(g.retrieve("Ann")).subgraph.relations) == ([rid] if shared else [])
+        assert (run(g.relations.get(rid)) is not None) == shared
+        assert run(g.relations.get(rid, as_of="2023-01-01")).id == rid
+        assert run(g.relations.get(rid, as_of="2025-01-01", known_at=later.created_at)).id == rid
+        assert run(g.relations.get(later.id, as_of="2099-01-01")).id == later.id
+        newest = run(g.relations.versions(rid))[0]
+        assert newest.invalidated_at == (later.event_time if shared else at)
+        assert run(g.sources.retire("crm")).source_diff.retired == []
+
+
+def test_sources_retire_shortens_a_scheduled_preference_end():
+    for shared in (False, True):
+        g = fresh_graph("sources-scheduled-preference")
+        liked = {
+            "subject_entity": "person:ann",
+            "key": "company",
+            "value_entity": "company:acme",
+            "event_time": "2020-01-01",
+        }
+        first = run(g.insert.facts({"entities": PEOPLE, "preferences": [liked]}, source_id="crm")).preferences[0]
+        if shared:
+            run(g.insert.facts({"preferences": [liked]}, source_id="wiki"))
+        later = run(
+            g.preferences.create("person:ann", "company", "company:acme", stance="disinterest", event_time="2099-01-01")
+        )
+        assert run(g.preferences.get(first.id)).invalidated_by == later.id
+        at = datetime(2024, 1, 1, tzinfo=timezone.utc)
+        result = run(g.sources.retire("crm", at=at))
+        assert result.source_diff.retired == []
+        assert [w.code for w in result.warnings] == ([] if shared else ["fact_retired_by_source"])
+        assert [p.id for p in run(g.preferences.list()).items] == ([first.id] if shared else [])
+        assert (run(g.preferences.get(first.id)) is not None) == shared
+        assert run(g.preferences.get(first.id, as_of="2023-01-01")).id == first.id
+        assert run(g.preferences.get(first.id, as_of="2025-01-01", known_at=later.created_at)).id == first.id
+        assert run(g.preferences.get(later.id, as_of="2099-01-01")).id == later.id
+        newest = run(g.preferences.versions(first.id))[0]
+        assert newest.invalidated_at == (later.event_time if shared else at)
+        assert run(g.sources.retire("crm")).warnings == []
+
+
 def test_sources_reject_an_unknown_source_and_a_future_time():
     g = fresh_graph("sources-bad")
     run(g.insert.facts({"entities": PEOPLE[:1]}, source_id="crm"))

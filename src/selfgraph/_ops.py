@@ -3932,11 +3932,11 @@ async def require_max_count(
 
 
 def _retired(edge: dict, by: str | None, at: datetime, known: datetime, *, in_place: bool = False) -> dict:
-    """Mark a relation version as no longer current because a newer relation superseded it.
+    """Mark a relation or preference version as no longer current.
 
     @param edge (dict): the edge row, current or already retired.
-    @param by (str | None): the id of the relation that superseded it, or None when relations.end ended it.
-    @param at (datetime): the superseding relation's effective time.
+    @param by (str | None): the relation, preference, or source version that superseded it, or None for an explicit end.
+    @param at (datetime): when the version ceased to be valid.
     @param known (datetime): when the retirement is written, for reads with known_at.
     @param in_place (bool): rewrite an already retired version under its own revision instead of adding one.
     @return (dict): the edge row with its version retired.
@@ -7308,42 +7308,46 @@ async def _supersede_source(
                 warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
             continue
         edge = await runner.get_current_edge(ns, rid)
-        if edge is not None and _is_preference_type(edge["type"]):
-            await schedule(runner, ns, [{"id": rid, **ended}])
-            await runner.update_current_edge(ns, rid, {"is_current": False, **ended})
+        if edge is None and rid.lower().startswith(("relation:", "preference:")):
+            newest = await _newest_edge(runner, ns, rid, lambda t: _is_relation_type(t) or _is_preference_type(t))
+            end = None if newest is None else from_iso(newest["props"].get("invalidated_at"))
+            if newest is not None and not newest["props"]["is_current"] and end is not None and end > at:
+                edge = newest
+            elif (
+                newest is not None and not newest["props"]["is_current"] and newest["props"].get("invalidated_by") == by
+            ):
+                if restated and was_current:
+                    if not _is_relation_type(newest["type"]):
+                        continue
+                    displaced = await retired_by(runner, ns, [newest], {rid})
+                    ids = [rival["props"]["id"] for rival in displaced]
+                    if not ids or not await _stated_elsewhere(runner, ns, source_id, ids):
+                        continue
+                if _is_preference_type(newest["type"]):
+                    warnings.append(
+                        InsertWarning(code="fact_retired_by_source", message=f"preference {rid} was retired: {reason}")
+                    )
+                    stances.append(newest)
+                else:
+                    retired.append(rid)
+                    warnings.append(
+                        InsertWarning(code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}")
+                    )
+        if edge is None:
+            continue
+        if _is_preference_type(edge["type"]):
+            gone = _retired(edge, by, at, known)
+            if edge["props"]["is_current"]:
+                await schedule(runner, ns, [{"id": rid, **ended}])
+                await runner.update_current_edge(ns, rid, {"is_current": False, **ended})
+            else:
+                rows_to_write = [(gone["type"], gone["from_id"], gone["to_id"], gone["props"])]
+                await _precheck_edges(runner, ns, L_PROFILE, L_ENTITY, rows_to_write)
+                await schedule(runner, ns, [gone["props"]])
+                await runner.create_edges(ns, L_PROFILE, L_ENTITY, rows_to_write)
             message = f"preference {rid} was retired: {reason}"
             warnings.append(InsertWarning(code="fact_retired_by_source", message=message))
-            stances.append(edge)
-            continue
-        if edge is None:
-            if rid.lower().startswith(("relation:", "preference:")):
-                newest = await _newest_edge(runner, ns, rid, lambda t: _is_relation_type(t) or _is_preference_type(t))
-                if (
-                    newest is not None
-                    and not newest["props"]["is_current"]
-                    and newest["props"].get("invalidated_by") == by
-                ):
-                    if restated and was_current:
-                        if not _is_relation_type(newest["type"]):
-                            continue
-                        displaced = await retired_by(runner, ns, [newest], {rid})
-                        ids = [rival["props"]["id"] for rival in displaced]
-                        if not ids or not await _stated_elsewhere(runner, ns, source_id, ids):
-                            continue
-                    if _is_preference_type(newest["type"]):
-                        warnings.append(
-                            InsertWarning(
-                                code="fact_retired_by_source", message=f"preference {rid} was retired: {reason}"
-                            )
-                        )
-                        stances.append(newest)
-                    else:
-                        retired.append(rid)
-                        warnings.append(
-                            InsertWarning(
-                                code="fact_retired_by_source", message=f"relation {rid} was retired: {reason}"
-                            )
-                        )
+            stances.append(gone)
             continue
         if not _is_relation_type(edge["type"]):
             continue
