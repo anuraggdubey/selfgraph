@@ -221,6 +221,30 @@ await forEachStore("maintenance.renameType", (spec) => {
   });
 
   it.each(["retype", "renameType"])(
+    "preserves decision status history when the actor changes type (%s)",
+    async (how) => {
+      const g = open();
+      await g.entities.create("Ann", "Person");
+      const hire = await g.decisions.create("Hire", {
+        actor_entity: "person:ann",
+        status: "active",
+        event_time: "2020-01-01",
+      });
+      const reversed = await g.decisions.update(hire.id, { status: "reversed" });
+      const completed = await g.decisions.update(hire.id, { status: "completed" });
+
+      if (how === "retype") await g.entities.retype("person:ann", "Employee");
+      else await g.maintenance.renameType("Person", "Employee", { dry_run: false });
+
+      const moved = (await g.decisions.get(decisionId("employee:ann", "Hire")))!;
+      expect(moved.status).toBe("completed");
+      expect(moved.status_history).toEqual(completed.status_history);
+      expect((await g.decisions.get(moved.id, { known_at: hire.created_at }))!.status).toBe("active");
+      expect((await g.decisions.get(moved.id, { known_at: reversed.updated_at }))!.status).toBe("reversed");
+    },
+  );
+
+  it.each(["retype", "renameType"])(
     "lets sources.retire reach the preferences and decisions a type change moved (%s)",
     async (how) => {
       const g = open();
