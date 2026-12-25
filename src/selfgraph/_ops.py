@@ -151,6 +151,7 @@ DECISION_CLEARABLE = (
 _MAX_ID_BYTES = 1024
 _PAGE = 500
 _BATCH = 1000
+_MAX_PAGE = 8000
 _TYPE_PREFIXES = 64
 _RELATION_ID_BATCH = 256
 _EXISTS_BATCH = 256
@@ -768,21 +769,36 @@ def _alias_list(name: str, items: Iterable[str]) -> list[str]:
     return [a for a in aliases if not isinstance(a, str) or (a and casefold(a) != own)]
 
 
-async def _paged(fetch: Callable[..., Any], cap: int | None = None, page: int = _PAGE) -> list:
-    """Call a skip/limit list function page by page until it runs dry or reaches the cap.
+async def _paged(fetch: Callable[..., Any], page: int = _PAGE) -> list:
+    """Call a skip/limit list function page by page until it runs dry.
 
     @param fetch (Callable[..., Awaitable[list]]): the list call, given skip and limit as keywords.
-    @param cap (int | None): the most rows to read, or None for all.
-    @param page (int): the rows to read per call.
+    @param page (int): the rows to read in the first call; see _pages.
     @return (list): every row read, in store order.
     """
-    out: list = []
-    while cap is None or len(out) < cap:
-        batch = await fetch(skip=len(out), limit=page)
-        out.extend(batch)
-        if len(batch) < page:
-            break
-    return out
+    return [row async for rows in _pages(fetch, page) for row in rows]
+
+
+async def _pages(fetch: Callable[..., Any], page: int = _PAGE) -> AsyncIterator[list]:
+    """Yield the pages of a skip/limit list function, each twice as long as the last up to _MAX_PAGE.
+
+    A store sorts every match again for each page, so growing pages keep a long read from repeating that sort for
+    every few hundred rows. Only a page shorter than the first ends the read, as a server may cap a longer one.
+
+    @param fetch (Callable[..., Awaitable[list]]): the list call, given skip and limit as keywords.
+    @param page (int): the rows to read in the first call.
+    @return (AsyncIterator[list]): each non-empty page, in store order.
+    """
+    skip = 0
+    limit = page
+    while True:
+        rows = await fetch(skip=skip, limit=limit)
+        if rows:
+            yield rows
+        if len(rows) < page:
+            return
+        skip += len(rows)
+        limit = max(page, min(limit * 2, _MAX_PAGE))
 
 
 async def _keyset(fetch: Callable[[str | None, int], Awaitable[list]], page: int = _PAGE) -> AsyncIterator[list]:
@@ -5785,21 +5801,34 @@ def _pick_as_of(edges: list[dict], decode: Callable[[dict], Any], as_of: AsOf, r
 
 
 def _retired_as_of(versions: list[_Version], as_of: AsOf) -> _Version | None:
-    """The newest version of a relation or preference retired by a point in time, as the graph knew it then.
+    """The effective version, or newest known if none started, with its first known retirement at or after it.
 
     @param versions (list[Relation | Preference]): every version of one relation or preference.
     @param as_of (AsOf): the valid time, and the time the graph knew it by.
-    @return (Relation | Preference | None): the newest version written by as_of.known, when its invalidation was
-        also written by then and happened at or before as_of.valid; None otherwise.
+    @return (Relation | Preference | None): the picked version with retirement metadata, if retired by as_of.
     """
-    known = [v for v in versions if _known_by(v.created_at, as_of.known)]
-    if not known:
+    ordered = sorted(
+        (_as_known(v, as_of.known) for v in versions if _known_by(v.created_at, as_of.known)),
+        key=lambda v: v.revision,
+    )
+    if not ordered:
         return None
-    newest = max(known, key=lambda v: v.revision)
-    ended = newest.invalidated_at
-    if not ended or not _known_by(newest.invalidated_known_at, as_of.known) or aware(ended) > as_of.valid:
-        return None
-    return _as_known(newest, as_of.known)
+    picked = next((v for v in reversed(ordered) if effective_time(v) <= as_of.valid), ordered[-1])
+    for version in ordered:
+        ended = version.invalidated_at
+        if version.revision < picked.revision or not ended or not _known_by(version.invalidated_known_at, as_of.known):
+            continue
+        if aware(ended) > as_of.valid:
+            return None
+        return picked.model_copy(
+            update={
+                "is_current": False,
+                "invalidated_at": ended,
+                "invalidated_by": version.invalidated_by,
+                "invalidated_known_at": version.invalidated_known_at,
+            }
+        )
+    return None
 
 
 async def relations_as_of(
