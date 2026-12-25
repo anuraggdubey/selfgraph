@@ -536,6 +536,14 @@ describe.skipIf(!PY)("cross-language conformance with the Python SDK", () => {
         retired_on_future_revision: [[1, { role: "retirement:one" }, "2024-01-01T00:00:00Z", false]],
         retired_before_start: [[1, "2090-01-01T00:00:00Z", "2024-01-01T00:00:00Z", false]],
       });
+      expect(fromTs).toMatchObject({
+        custom_preference_correction: [
+          ["preference:a-note", "preference:review", "preference:z-survey"],
+          "preference:z-survey",
+          "2020-01-01T00:00:00Z",
+          ["preference:z-survey", "preference:a-note"],
+        ],
+      });
       const ended = Object.values((fromTs as { versions: Record<string, unknown[][]> }).versions).map((v) => v[0]![3]);
       expect(ended.filter((at) => at !== null).sort()).toEqual(["2022-01-01T00:00:00Z", "2026-01-01T00:00:00Z"]);
       expect((fromTs as { undated_correction: unknown[][] }).undated_correction.map((v) => v[2])).toEqual([
