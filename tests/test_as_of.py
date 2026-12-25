@@ -937,6 +937,50 @@ def test_reassertion_keeps_the_earlier_retirement_in_historical_lists():
     assert listed(2023) == [(2, None)]
 
 
+def test_historical_lists_find_retirement_on_a_future_effective_revision():
+    g = graph()
+    for source, year in (("one", 2020), ("two", 2035)):
+        result = run(
+            g.insert.facts({"relations": [works_at("acme", year, properties={"role": source})]}, source_id=source)
+        )
+    rid = result.relations[0].id
+    run(g.sources.retire("one", at=utc(2024)))
+    before = instant()
+    run(g.sources.retire("two", at=utc(2024)))
+    [latest, earlier] = run(g.relations.versions(rid))
+    assert (latest.revision, latest.invalidated_at, earlier.invalidated_at) == (2, utc(2024), None)
+
+    def listed(year, **options):
+        page = run(g.relations.list(as_of=utc(year), include_invalidated=True, **options))
+        return [(r.revision, r.properties, r.invalidated_at, r.invalidated_known_at, r.is_current) for r in page.items]
+
+    assert listed(2030, known_at=before) == [(1, {"role": "one"}, None, None, False)]
+    assert listed(2030) == [(1, {"role": "one"}, utc(2024), latest.invalidated_known_at, False)]
+    assert listed(2030, known_at=instant()) == listed(2030)
+    assert listed(2023) == [(1, {"role": "one"}, None, None, False)]
+    assert listed(2019) == []
+    assert listed(2035) == [(2, {"role": "two"}, utc(2024), latest.invalidated_known_at, False)]
+    assert run(g.relations.list(as_of=utc(2030))).items == []
+
+
+def test_historical_retirement_lists_apply_event_time_corrections_at_known_at():
+    g = graph()
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
+    run(g.relations.end(acme.id, at=utc(2021)))
+    run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2022)))
+    before = instant()
+    run(g.relations.correct(acme.id, event_time=utc(2024)))
+
+    def listed(**options):
+        page = run(g.relations.list(as_of=utc(2023), include_invalidated=True, **options))
+        return [(r.revision, r.invalidated_at) for r in page.items]
+
+    assert listed(known_at=before) == [(2, None)]
+    assert listed() == [(1, utc(2021))]
+    assert listed(known_at=instant()) == [(1, utc(2021))]
+    assert run(g.relations.list(as_of=utc(2023))).items == []
+
+
 def test_end_needs_a_time_after_the_start_and_a_current_relation(capsys):
     g = employment_graph("end-bad")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time="2020-01-01"))

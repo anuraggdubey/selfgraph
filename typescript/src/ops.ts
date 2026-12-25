@@ -5769,29 +5769,38 @@ export function pickAsOf<T extends Relation | Preference>(
 }
 
 /**
- * The newest version of a relation or preference retired by a point in time, as the graph knew it then.
+ * The version effective at a point in time, with its first known retirement at or after that revision.
  *
  * @param versions (readonly T[]): every version of one relation or preference.
  * @param asOf (AsOf): the valid time, and the time the graph knew it by.
- * @return (T | null): the highest revision effective by asOf.valid and written by asOf.known, if its retirement
- *   had happened and was known by those cutoffs, else null.
+ * @return (T | null): the effective version with retirement metadata, if retired by asOf.
  */
 function retiredAsOf<T extends Relation | Preference>(versions: readonly T[], asOf: AsOf): T | null {
   const at = epochMicros(asOf.valid);
-  let newest: T | null = null;
-  for (const version of versions) {
-    if (!knownBy(version.created_at, asOf.known)) continue;
-    const known = asKnown(version, asOf.known);
-    if (epochMicros(effectiveTime(known)) <= at && (newest === null || known.revision > newest.revision)) {
-      newest = known;
+  const ordered = versions
+    .filter((v) => knownBy(v.created_at, asOf.known))
+    .map((v) => asKnown(v, asOf.known))
+    .sort((a, b) => a.revision - b.revision);
+  let picked: T | null = null;
+  for (const version of ordered) {
+    if (epochMicros(effectiveTime(version)) <= at) picked = version;
+  }
+  if (picked === null) return null;
+  for (const version of ordered) {
+    const ended = version.invalidated_at;
+    if (version.revision < picked.revision || !ended || !knownBy(version.invalidated_known_at, asOf.known)) {
+      continue;
     }
+    if (epochMicros(ended) > at) return null;
+    return {
+      ...picked,
+      is_current: false,
+      invalidated_at: ended,
+      invalidated_by: version.invalidated_by,
+      invalidated_known_at: version.invalidated_known_at,
+    };
   }
-  if (newest === null) return null;
-  const ended = newest.invalidated_at;
-  if (!ended || !knownBy(newest.invalidated_known_at, asOf.known) || epochMicros(ended) > at) {
-    return null;
-  }
-  return newest;
+  return null;
 }
 
 /**

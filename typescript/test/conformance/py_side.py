@@ -6082,6 +6082,21 @@ async def supersede(graph):
     await fixing.relations.create("person:ann", "ADVISES", "company:acme", event_time="2023-01-01")
     gap = await fixing.relations.list(type="ADVISES", as_of="2022-01-01", include_invalidated=True)
     out["retired_before_reassertion"] = [[r.revision, _serde.json_iso(r.invalidated_at)] for r in gap.items]
+    for source, year in (("retirement:one", 2020), ("retirement:two", 2035)):
+        fact = {
+            "from_entity": "person:ann",
+            "type": "CONSULTS",
+            "to_entity": "company:acme",
+            "event_time": f"{year}-01-01",
+            "properties": {"role": source},
+        }
+        await fixing.insert.facts({"relations": [fact]}, source_id=source)
+    for source in ("retirement:one", "retirement:two"):
+        await fixing.sources.retire(source, at="2024-01-01")
+    retired = await fixing.relations.list(type="CONSULTS", as_of="2030-01-01", include_invalidated=True)
+    out["retired_on_future_revision"] = [
+        [r.revision, r.properties, _serde.json_iso(r.invalidated_at), r.is_current] for r in retired.items
+    ]
     return out
 
 
