@@ -2242,6 +2242,43 @@ function suite(spec: StoreSpec): void {
     ]);
   });
 
+  it.each(["delete", "move"])("restoring a replaced relation keeps its explicit end (%s)", async (remove) => {
+    const g = await graph("supersede");
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: at(2020) });
+    const ended = await g.relations.end(ACME, { at: at(2099) });
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: at(2030) });
+    const before = await instant();
+    if (remove === "delete") await g.relations.delete(GLOBEX);
+    else await g.relations.correct(GLOBEX, { event_time: at(2100) });
+    expect(await employers(g, "2031-01-01")).toEqual(["company:acme"]);
+    expect(await employers(g, "2098-01-01")).toEqual(["company:acme"]);
+    expect(await employers(g, "2099-01-01")).toEqual([]);
+    expect(await employers(g, "2100-01-01")).toEqual(remove === "delete" ? [] : ["company:globex"]);
+    expect(await employers(g, "2031-01-01", ended.invalidated_known_at!)).toEqual(["company:acme"]);
+    expect(await employers(g, "2031-01-01", before)).not.toContain("company:acme");
+    const latest = (await g.relations.versions(ACME))[0]!;
+    expect([latest.invalidated_at, latest.invalidated_by]).toEqual([at(2099), null]);
+  });
+
+  it("a shortened scheduled end applies before the latest revision", async () => {
+    const g = await graph("supersede");
+    await g.relations.create("person:ann", "WORKS_AT", "company:acme", { event_time: at(2020) });
+    await insert(g, [annAt("acme", 2035, { role: "cto" })]);
+    const ended = await g.relations.end(ACME, { at: at(2099) });
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: at(2030) });
+    await insert(g, [annAt("globex", 2040)]);
+    expect(await employers(g, "2029-01-01")).toEqual(["company:acme"]);
+    expect(await employers(g, "2031-01-01")).toEqual(["company:globex"]);
+    expect(await employers(g, "2031-01-01", ended.invalidated_known_at!)).toEqual(["company:acme"]);
+    const page = await g.relations.list({ as_of: at(2031), include_invalidated: true });
+    expect(page.items.find((r) => r.id === ACME)?.invalidated_at).toEqual(at(2030));
+    await g.relations.delete(GLOBEX);
+    expect(await employers(g, "2031-01-01")).toEqual(["company:acme"]);
+    expect(await employers(g, "2099-01-01")).toEqual([]);
+    await g.relations.create("person:ann", "WORKS_AT", "company:globex", { event_time: at(2031) });
+    expect(await employers(g, "2032-01-01")).toEqual(["company:globex"]);
+  });
+
   it("a scheduled end only moves when enough newer relations overlap", async () => {
     const relations = [{ type: "WORKS_AT", from: { max_count: 2 } }];
     const g = open({ schema: { ...SPEC, relations }, contradiction: "supersede" });

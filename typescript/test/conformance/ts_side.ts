@@ -9042,11 +9042,18 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
   );
   const scheduled = await clearing.relations.end(newer.id, { at: "2099-01-01" });
   await clearing.entities.create("Bob", "Person");
-  await clearing.relations.create("person:bob", "WORKS_AT", "company:two", { event_time: "2030-01-01" });
+  const replacement = await clearing.relations.create("person:bob", "WORKS_AT", "company:two", {
+    event_time: "2030-01-01",
+  });
   const scheduled_end = [];
   for (const known_at of [null, scheduled.invalidated_known_at]) {
     const page = await clearing.relations.list({ as_of: "2031-01-01", known_at });
     scheduled_end.push(page.items.map((r) => r.from_entity));
+  }
+  await clearing.relations.delete(replacement.id);
+  const scheduled_end_restored = [];
+  for (const as_of of ["2031-01-01", "2099-01-01"]) {
+    scheduled_end_restored.push((await clearing.relations.list({ as_of })).items.map((r) => r.from_entity));
   }
   for (const side of ["from", "to"] as const) {
     const strict = new SelfGraph(graph.store, {
@@ -9598,6 +9605,7 @@ export async function supersede(graph: SelfGraph): Promise<Record<string, unknow
     corrected_start,
     corrected_too_late,
     scheduled_end,
+    scheduled_end_restored,
     ended,
     ended_evidence,
     retired_before_reassertion: gap.items.map((r) => [r.revision, jsonIso(r.invalidated_at!)]),
