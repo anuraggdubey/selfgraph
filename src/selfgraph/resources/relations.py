@@ -357,14 +357,15 @@ class Relations(Resource):
     ) -> Relation:
         """End a relation at a time with nothing replacing it, retiring its current version and keeping its history.
 
-        Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot. An
-        insert that states it again with a later event time makes it current again.
+        Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot.
+        If a future supersession already ends it earlier, the earlier retirement still applies. An insert that
+        states it again with a later event time makes it current again.
 
         @param id (str): the relation id.
         @param at (date | str | None): when the relation stopped being true, or None for now.
         @param evidence (Iterable[EvidenceInput] | None): evidence for the end, such as the quote saying it ended,
             recorded with the relation's evidence as update records it.
-        @return (Relation): the ended version, with invalidated_at set to the end and no invalidated_by.
+        @return (Relation): the ended version, bounded by an earlier supersession if present.
         """
         check_options("relations.end", options, ["at", "evidence"])
         _ops._validate_own_id("relation", id)

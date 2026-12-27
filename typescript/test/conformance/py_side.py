@@ -5970,6 +5970,76 @@ async def supersede(graph):
         [r.from_entity for r in (await clearing.relations.list(as_of=when)).items]
         for when in ("2031-01-01", "2099-01-01")
     ]
+    ranked_graph = SelfGraph(
+        graph.store, namespace=graph.namespace + "-scheduled-rank", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await ranked_graph.initialize()
+    await ranked_graph.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Person", "name": "Bob"},
+                {"type": "Company", "name": "Two"},
+            ]
+        }
+    )
+    ranked_old = await ranked_graph.relations.create("person:ann", "WORKS_AT", "company:two", event_time="2020-01-01")
+    await ranked_graph.relations.end(ranked_old.id, at="2099-01-01")
+    await ranked_graph.insert.facts(
+        {
+            "relations": [
+                {
+                    "from_entity": "person:ann",
+                    "type": "WORKS_AT",
+                    "to_entity": "company:two",
+                    "event_time": "2041-01-01",
+                }
+            ]
+        }
+    )
+    backdated = await ranked_graph.relations.create("person:bob", "WORKS_AT", "company:two", event_time="2030-01-01")
+    scheduled_rank = [
+        [r.from_entity for r in (await ranked_graph.relations.list(as_of=when)).items]
+        for when in ("2031-01-01", "2042-01-01")
+    ]
+    await ranked_graph.relations.delete(backdated.id)
+    result = await ranked_graph.insert.facts(
+        {
+            "relations": [
+                {
+                    "from_entity": "person:bob",
+                    "type": "WORKS_AT",
+                    "to_entity": "company:two",
+                    "event_time": "2050-01-01",
+                }
+            ]
+        }
+    )
+    scheduled_warnings = [w.code for w in result.warnings]
+    await ranked_graph.relations.delete(result.relations[0].id)
+    late = SelfGraph(
+        graph.store, namespace=graph.namespace + "-late-end", schema=SUPERSEDE_SCHEMA, contradiction="supersede"
+    )
+    await late.initialize()
+    await late.insert.facts(
+        {
+            "entities": [
+                {"type": "Person", "name": "Ann"},
+                {"type": "Company", "name": "One"},
+                {"type": "Company", "name": "Two"},
+            ]
+        }
+    )
+    first = await late.relations.create("person:ann", "WORKS_AT", "company:one", event_time="2020-01-01")
+    second = await late.relations.create("person:ann", "WORKS_AT", "company:two", event_time="2030-01-01")
+    cutoff = await late.relations.end(first.id, at="2099-01-01")
+    late_end = [
+        [r.to_entity for r in (await late.relations.list(as_of="2031-01-01")).items],
+        json_iso(cutoff.invalidated_at),
+    ]
+    await late.relations.delete(second.id)
+    for when in ("2031-01-01", "2099-01-01"):
+        late_end.append([r.to_entity for r in (await late.relations.list(as_of=when)).items])
     for side in ("from", "to"):
         strict = SelfGraph(
             graph.store,
@@ -6068,7 +6138,14 @@ async def supersede(graph):
         [link("ann", "initech", 2026)],
         [link("ann", "globex", 2024), link("bob", "acme", 2022)],
     ]
-    out = {"warnings": [], "scheduled_end": scheduled_end, "scheduled_end_restored": scheduled_end_restored}
+    out = {
+        "warnings": [],
+        "scheduled_end": scheduled_end,
+        "scheduled_end_restored": scheduled_end_restored,
+        "scheduled_rank": scheduled_rank,
+        "scheduled_warnings": scheduled_warnings,
+        "late_end": late_end,
+    }
     for batch in batches:
         result = await graph.insert.facts({"relations": batch})
         out["warnings"].append([w.code for w in result.warnings])

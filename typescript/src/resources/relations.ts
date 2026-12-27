@@ -349,11 +349,13 @@ export class Relations extends Resource {
   /**
    * End a relation at a time with nothing replacing it, retiring its current version and keeping its history.
    *
-   * Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot. An insert that states it again with a later event time makes it current again.
+   * Reads as_of or over a range after the end no longer return it, and it no longer holds a max_count slot.
+   * If a future supersession already ends it earlier, the earlier retirement still applies. An insert that
+   * states it again with a later event time makes it current again.
    *
    * @param id (string): the relation id.
    * @param options (EndOptions): at, when the relation stopped being true, or null for now, and evidence for the end, recorded as update records it.
-   * @return (Relation): the ended version, with invalidated_at set to the end and no invalidated_by.
+   * @return (Relation): the ended version, bounded by an earlier supersession if present.
    */
   async end(id: string, options: EndOptions = {}): Promise<Relation> {
     checkOptions("relations.end", options, END_KEYS);

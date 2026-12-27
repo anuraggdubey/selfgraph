@@ -3659,6 +3659,8 @@ class Contradictions:
         self._dirty: dict[tuple[str, str, str], int] = {}
         self._certified = {rel.id for rel in current if rel.certified_at is not None}
         for rel in history:
+            if rel.certified_at is not None:
+                self._certified.add(rel.id)
             if rel.invalidated_by is not None and rel.invalidated_at is not None:
                 self._ended[rel.id] = (rel.invalidated_by, rel.invalidated_at)
             for key, _ in _cap_slots(self._caps, rel.type, rel.from_entity, rel.to_entity):
@@ -3671,8 +3673,8 @@ class Contradictions:
         """Order a relation by effective time, then write time when current or restoring, and record its start.
 
         A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
-        deleted does not move it ahead of a relation written later. A scheduled explicit end bounds the entire
-        stretch, which ranks from its start rather than a later property revision.
+        deleted does not move it ahead of a relation written later. The rank uses the newest statement's
+        effective time even if it has a scheduled end; the stretch start is only for validity windows.
 
         @param version (Relation): the relation version.
         @param restored (bool): whether a retired version is being restored as current.
@@ -3687,8 +3689,7 @@ class Contradictions:
         when = min(aware(v.created_at) for v in found) if restored else aware(version.created_at)
         if version.is_current:
             self._ended.pop(version.id, None)
-        start = self._starts[version.id] if explicit is not None else effective_time(version)
-        return (start, when if written else _NEVER)
+        return (effective_time(version), when if written else _NEVER)
 
     def _fact_windows(
         self,
@@ -3963,6 +3964,19 @@ class Contradictions:
                     displaced = self._overlap_before(newer, limit, rid, windows, until)
                     if displaced is None:
                         continue
+                    if rid in self._certified:
+                        slots.append(
+                            InsertWarning(
+                                code="certified_kept",
+                                message=f"relation {rid} is certified, so it stays current beside newer {canonical} "
+                                f"relations at {side} entity {endpoint} (max_count {limit})",
+                            )
+                        )
+                        continue
+                    if rid not in retired:
+                        slots.append(rid)
+                    keeper = displaced[0]
+                    why[rid] = (key, limit, keeper, facts[keeper][0] == facts[rid][0])
                 else:
                     displaced = self._shared_displacement(
                         rid, ended[0], self._displaced_at(newer, limit, rid, windows), key, retired
@@ -6455,7 +6469,17 @@ async def end_relation(
     edge = cast(dict, await _newest_edge(runner, ns, rid, _is_relation_type))
     if rid in counts:
         edge = {**edge, "props": {**edge["props"], "source_count": counts[rid]}}
-    [ended] = await retire_relations(runner, ns, [(edge, None, when)], known)
+    retired_by, retired_at = current.invalidated_by, current.invalidated_at
+    if retired_by is not None and not _by_source(retired_by) and retired_at is not None and retired_at < when:
+        explicit = _retired(edge, None, when, known)
+        bounded = _retired(explicit, retired_by, retired_at, known)
+        rows = [(e["type"], e["from_id"], e["to_id"], e["props"]) for e in (explicit, bounded)]
+        await _precheck_edges(runner, ns, L_ENTITY, L_ENTITY, rows)
+        await schedule(runner, ns, [props for *_, props in rows])
+        await runner.create_edges(ns, L_ENTITY, L_ENTITY, rows)
+        ended = _relation_of(bounded)
+    else:
+        [ended] = await retire_relations(runner, ns, [(edge, None, when)], known)
     await _write_evidence(runner, ns, records, known)
     return ended
 

@@ -3655,6 +3655,7 @@ export class Contradictions {
   ) {
     for (const [rid, found] of versions) this.versions.set(rid, [...found]);
     for (const rel of history) {
+      if (rel.certified_at !== null) this.certified.add(rel.id);
       this.times.set(rel.id, effectiveTime(rel));
       if (rel.invalidated_by !== null && rel.invalidated_at !== null) {
         this.ended.set(rel.id, [rel.invalidated_by, rel.invalidated_at]);
@@ -3679,8 +3680,8 @@ export class Contradictions {
    * Order a relation by effective time, then a current or restoring version by write time, and record when it began.
    *
    * A restored version ranks by its earliest stored write time, so a pointer revision added when its retirer is
-   * deleted does not move it ahead of a relation written later. A scheduled explicit end bounds the entire
-   * stretch, which ranks from its start rather than a later property revision.
+   * deleted does not move it ahead of a relation written later. The rank uses the newest statement's
+   * effective time even if it has a scheduled end; the stretch start is only for validity windows.
    *
    * @param version (Relation): the relation version.
    * @param restored (boolean): whether a retired version is being restored as current.
@@ -3699,9 +3700,7 @@ export class Contradictions {
         )
       : version.created_at;
     if (version.is_current) this.ended.delete(version.id);
-    const rank = rankOf(version, restored, written);
-    if (explicit !== null) return [epochMicros(this.starts.get(version.id)!), rank[1]!];
-    return rank;
+    return rankOf(version, restored, written);
   }
 
   /**
@@ -4033,6 +4032,19 @@ export class Contradictions {
           if (until === null || known === null || epochMicros(until) <= epochMicros(known)) continue;
           displaced = this.overlapBefore(newer, limit, rid, windows, until);
           if (displaced === null) continue;
+          if (this.certified.has(rid)) {
+            slots.push(
+              insertWarning(
+                "certified_kept",
+                `relation ${rid} is certified, so it stays current beside newer ${canonical} relations at ${side} ` +
+                  `entity ${endpoint} (max_count ${limit})`,
+              ),
+            );
+            continue;
+          }
+          if (!retired.has(rid)) slots.push(rid);
+          const keeper = displaced[0];
+          why.set(rid, [key, limit, keeper, facts.get(keeper)![0] === facts.get(rid)![0]]);
         } else {
           displaced = this.sharedDisplacement(
             rid,
@@ -6820,9 +6832,25 @@ export async function endRelation(
   const newest = newestEdge(await typedEdgeVersions(runner, ns, rid, isRelationType))!;
   const count = counts.get(rid);
   const edge = count === undefined ? newest : { ...newest, props: { ...newest.props, source_count: count } };
-  const [ended] = await retireRelations(runner, ns, [[edge, null, when]], known);
+  const { invalidated_by: retiredBy, invalidated_at: retiredAt } = current;
+  let ended: Relation;
+  if (retiredBy !== null && !bySource(retiredBy) && retiredAt !== null && epochMicros(retiredAt) < epochMicros(when)) {
+    const explicit = retiredEdge(edge, null, when, known);
+    const bounded = retiredEdge(explicit, retiredBy, retiredAt, known);
+    const rows: EdgeWrite[] = [explicit, bounded].map((e) => [e.type, e.from_id, e.to_id, e.props]);
+    precheckEdges(runner, ns, L_ENTITY, L_ENTITY, rows);
+    await schedule(
+      runner,
+      ns,
+      rows.map((row) => row[3]),
+    );
+    await runner.createEdges(ns, L_ENTITY, L_ENTITY, rows);
+    ended = relationOf(bounded);
+  } else {
+    ended = (await retireRelations(runner, ns, [[edge, null, when]], known))[0]!;
+  }
   await writeEvidence(runner, ns, records, known);
-  return ended!;
+  return ended;
 }
 
 /**

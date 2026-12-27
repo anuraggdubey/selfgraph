@@ -966,25 +966,70 @@ def test_restoring_a_replaced_relation_keeps_its_explicit_end(remove):
     assert (latest.invalidated_at, latest.invalidated_by) == (utc(2099), None)
 
 
-def test_shortened_scheduled_end_applies_before_the_latest_revision():
+def test_newest_statement_ranks_the_same_with_or_without_scheduled_end():
+    for scheduled in (False, True):
+        g = employment_graph("end", contradiction="supersede")
+        acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
+        run(g.insert.facts({"relations": [works_at("acme", 2035, properties={"role": "cto"})]}))
+        if scheduled:
+            run(g.relations.end(acme.id, at=utc(2099)))
+        globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2030)))
+        before = instant()
+        assert _employers(g, utc(2031)) == _employers(g, utc(2041)) == ["company:acme"]
+        latest = run(g.relations.versions(acme.id))[0]
+        assert latest.invalidated_at == (utc(2099) if scheduled else None)
+        run(g.insert.facts({"relations": [works_at("globex", 2040)]}))
+        assert _employers(g, utc(2031)) == ["company:acme"]
+        assert _employers(g, utc(2041)) == ["company:globex"]
+        assert _employers(g, utc(2041), known_at=before) == ["company:acme"]
+        assert run(g.relations.versions(acme.id))[0].invalidated_at == utc(2040)
+        run(g.relations.delete(globex.id))
+        assert _employers(g, utc(2041)) == ["company:acme"]
+        assert _employers(g, utc(2099)) == ([] if scheduled else ["company:acme"])
+        replacement = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2050)))
+        assert _employers(g, utc(2051)) == ["company:globex"]
+        assert run(g.relations.versions(acme.id))[0].invalidated_by == replacement.id
+
+
+def test_scheduled_relation_restated_before_end_keeps_latest_rank():
     g = employment_graph("end", contradiction="supersede")
     acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
-    run(g.insert.facts({"relations": [works_at("acme", 2035, properties={"role": "cto"})]}))
-    ended = run(g.relations.end(acme.id, at=utc(2099)))
-    run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2030)))
-    run(g.insert.facts({"relations": [works_at("globex", 2040)]}))
-    assert _employers(g, utc(2029)) == ["company:acme"]
+    run(g.relations.end(acme.id, at=utc(2090)))
+    run(g.insert.facts({"relations": [works_at("acme", 2041)]}))
+    run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2025)))
+    assert _employers(g, utc(2026)) == _employers(g, utc(2035)) == ["company:acme"]
+    assert run(g.relations.versions(acme.id))[0].invalidated_at == utc(2090)
+    run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2050)))
+    assert _employers(g, utc(2051)) == ["company:globex"]
+    assert run(g.relations.versions(acme.id))[0].invalidated_at == utc(2050)
+
+
+@pytest.mark.parametrize("certified", [False, True])
+def test_scheduled_relation_superseding_preserves_certification_and_warnings(certified):
+    g = employment_graph("end", contradiction="supersede")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
+    if certified:
+        run(g.relations.certify(acme.id, by="reviewer"))
+    run(g.relations.end(acme.id, at=utc(2099)))
+    result = run(g.insert.facts({"relations": [works_at("globex", 2030)]}))
+    latest = run(g.relations.versions(acme.id))[0]
+    assert latest.invalidated_at == utc(2099 if certified else 2030)
+    assert [w.code for w in result.warnings] == ["certified_kept" if certified else "relation_superseded"]
+    assert sorted(_employers(g, utc(2031))) == (["company:acme", "company:globex"] if certified else ["company:globex"])
+
+
+def test_recording_explicit_end_after_replacement_preserves_shorter_retirement():
+    g = employment_graph("end", contradiction="supersede")
+    acme = run(g.relations.create("person:ann", "WORKS_AT", "company:acme", event_time=utc(2020)))
+    globex = run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2030)))
+    before = instant()
     assert _employers(g, utc(2031)) == ["company:globex"]
-    assert _employers(g, utc(2031), known_at=ended.invalidated_known_at) == ["company:acme"]
-    page = run(g.relations.list(as_of=utc(2031), include_invalidated=True))
-    old = next(r for r in page.items if r.id == acme.id)
-    assert old.invalidated_at == utc(2030)
-    globex = run(g.relations.list(as_of=utc(2031))).items[0]
+    ended = run(g.relations.end(acme.id, at=utc(2099)))
+    assert (ended.invalidated_at, ended.invalidated_by) == (utc(2030), globex.id)
+    assert _employers(g, utc(2031)) == _employers(g, utc(2031), known_at=before) == ["company:globex"]
     run(g.relations.delete(globex.id))
     assert _employers(g, utc(2031)) == ["company:acme"]
     assert _employers(g, utc(2099)) == []
-    run(g.relations.create("person:ann", "WORKS_AT", "company:globex", event_time=utc(2031)))
-    assert _employers(g, utc(2032)) == ["company:globex"]
 
 
 def test_scheduled_end_only_moves_when_enough_newer_relations_overlap():

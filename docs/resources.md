@@ -450,9 +450,13 @@ ended.invalidated_at   # 2004-03-01, with no invalidated_by
   With `contradiction="supersede"`, if a newer relation displaces it before
   its scheduled end, it ends when the replacement takes effect. An earlier
   `known_at` still sees the original schedule. A replacement starting at or
-  after T leaves the end unchanged. If the replacement is deleted or moved
-  beyond T, the original explicit end still applies. The relations it retired
-  stay retired.
+  after T leaves the end unchanged. The newest statement ranks first, whether
+  or not its relation has a scheduled end. Certified relations keep their
+  scheduled end and warn with `certified_kept`; shortening an uncertified
+  scheduled end returns a supersession warning. A later explicit end recorded
+  after a future supersession does not extend the relation past the
+  supersession. If the replacement is deleted or moved beyond T, the original
+  explicit end still applies. The relations it retired stay retired.
 - `at` defaults to now. A T in the future keeps the relation current until then.
   A T at or before the version's start fails with `invalid_argument` and
   `field="at"`. Ending a retired relation fails with `relation_invalidated`.
