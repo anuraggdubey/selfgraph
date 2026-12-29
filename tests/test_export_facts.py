@@ -128,6 +128,18 @@ def test_export_round_trip_preserves_null_attribute_defaults():
     assert run(g.entities.get(ann.id)).properties == {"keep": False}
 
 
+def test_erasing_an_import_source_removes_its_null_default():
+    back = fresh_graph("restore_sourced_null")
+    ann = run(back.entities.create("Ann", "Person", properties={"keep": False}))
+    g = fresh_graph("export_sourced_null")
+    run(g.entities.create("Ann", "Person"))
+    run(g.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False))
+    run(back.insert.facts(run(g.export_facts()), source_id="import"))
+    assert run(back.entities.get(ann.id)).properties == {"keep": False, "nickname": None}
+    run(back.sources.erase("import"))
+    assert run(back.entities.get(ann.id)).properties == {"keep": False}
+
+
 def test_an_old_export_does_not_undo_what_was_written_since():
     g = fresh_graph("export_stale")
     pref = {"subject_entity": "person:ann", "key": "db", "value_entity": "tool:pg"}

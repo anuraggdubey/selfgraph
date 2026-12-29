@@ -2427,6 +2427,7 @@ async def upsert_entities(
     @param exported_at (datetime | None): when the facts were exported, or None for ordinary property updates.
     @return (list[Entity]): each input's stored entity, in input order.
     """
+    merge = _overlay_props if exported_at is not None else _merge_props
     keyed = []
     stated: dict[str, dict[str, Any]] = {}
     for ent in ents:
@@ -2436,7 +2437,8 @@ async def upsert_entities(
         eid = ent.id or _ids.entity_id(etype, ename)
         _validate_entity_identity(eid, etype, ename)
         keyed.append((eid, etype, ename, ent))
-        stated[eid] = _add_values(stated.get(eid, {}), stated_values(ent.properties, [*ent.aliases, ename]))
+        statement = {"properties": merge(None, ent.properties), "aliases": [*ent.aliases, ename]}
+        stated[eid] = _add_values(stated.get(eid, {}), statement)
     eids = _dedup_list(eid for eid, *_ in keyed)
     await _lock_nodes(runner, ns, L_ENTITY, eids)
     raw = await _nodes_by_id(runner, ns, L_ENTITY, eids)
@@ -2466,7 +2468,6 @@ async def upsert_entities(
     )
 
     current: dict[str, Entity] = dict(stored)
-    merge = _overlay_props if exported_at is not None else _merge_props
     writes: dict[str, dict] = {}
     out: list[Entity] = []
     for eid, etype, ename, ent in keyed:

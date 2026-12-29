@@ -150,6 +150,18 @@ function suite(spec: StoreSpec) {
     expect((await g.entities.get(ann.id))!.properties).toEqual({ keep: false });
   });
 
+  it("removes a null default when its import source is erased", async () => {
+    const back = open();
+    const ann = await back.entities.create("Ann", "Person", { properties: { keep: false } });
+    const g = open();
+    await g.entities.create("Ann", "Person");
+    await g.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
+    await back.insert.facts(await g.exportFacts(), { source_id: "import" });
+    expect((await back.entities.get(ann.id))!.properties).toEqual({ keep: false, nickname: null });
+    await back.sources.erase("import");
+    expect((await back.entities.get(ann.id))!.properties).toEqual({ keep: false });
+  });
+
   it("does not undo what was written since when an old export is inserted", async () => {
     const g = open();
     const pref = { subject_entity: "person:ann", key: "db", value_entity: "tool:pg" };

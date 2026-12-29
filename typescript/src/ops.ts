@@ -2245,13 +2245,15 @@ export async function upsertEntities(
   sourced: boolean | null = null,
   exportedAt: Date | null = null,
 ): Promise<Entity[]> {
+  const merge = exportedAt !== null ? overlayProps : mergeProps;
   const stated = new Map<string, StatedValues>();
   const keyed = ents.map((ent) => {
     const etype = cleanText(ent.type);
     const ename = cleanText(ent.name);
     const eid = ent.id || ids.entityId(etype, ename);
     validateEntityIdentity(eid, etype, ename);
-    stated.set(eid, addValues(stated.get(eid) ?? {}, statedValues(ent.properties, [...ent.aliases, ename])));
+    const statement = { properties: merge(null, ent.properties), aliases: [...ent.aliases, ename] };
+    stated.set(eid, addValues(stated.get(eid) ?? {}, statement));
     return { eid, etype, ename, ent };
   });
   const eids = dedupList(keyed.map((k) => k.eid));
@@ -2280,7 +2282,6 @@ export async function upsertEntities(
   );
 
   const current = new Map(stored);
-  const merge = exportedAt !== null ? overlayProps : mergeProps;
   const writes = new Map<string, Props>();
   const out: Entity[] = [];
   for (const { eid, etype: given, ename, ent } of keyed) {

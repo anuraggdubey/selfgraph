@@ -3664,6 +3664,10 @@ async def sources_erase(graph):
     wiki = {"entities": people[1:2], "relations": [{**works, "properties": {"since": "2019"}}]}
     await g.insert.facts(wiki, source_id="wiki")
     await g.insert.facts({"entities": people[1:2], "relations": [{**works, "properties": {"note": "x"}}]})
+    origin = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_erase_origin")
+    await origin.entities.create("Ann", "Person")
+    await origin.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False)
+    await g.insert.facts(await origin.export_facts(), source_id="import")
     stored = await g.store.match_nodes(g.namespace, "Evidence")
     values = sorted(row.get("values_json") or "" for row in stored)
     by_hand = sorted([row["id"], row["target_id"]] for row in stored if not row["source_id"])
@@ -3671,6 +3675,7 @@ async def sources_erase(graph):
     def counts(r):
         return [r.dry_run, r.erased, r.source_versions, r.passages, r.evidence, r.deleted_entities]
 
+    await g.sources.erase("import")
     plan = await g.sources.erase("crm", dry_run=True)
     done = await g.sources.erase("crm")
     errors = []

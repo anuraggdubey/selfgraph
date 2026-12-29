@@ -4921,6 +4921,10 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
   const wiki = { entities: people.slice(1, 2), relations: [{ ...works, properties: { since: "2019" } }] };
   await g.insert.facts(wiki, { source_id: "wiki" });
   await g.insert.facts({ entities: people.slice(1, 2), relations: [{ ...works, properties: { note: "x" } }] });
+  const origin = new SelfGraph(graph.store, { namespace: `${graph.namespace}_erase_origin` });
+  await origin.entities.create("Ann", "Person");
+  await origin.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
+  await g.insert.facts(await origin.exportFacts(), { source_id: "import" });
   const stored = await g.store.matchNodes(g.namespace, "Evidence");
   const values = stored.map((row) => (row.values_json as string | undefined) ?? "").sort(comparePy);
   const byHand = stored
@@ -4935,6 +4939,7 @@ async function sourcesErase(graph: SelfGraph): Promise<object> {
     r.evidence,
     r.deleted_entities,
   ];
+  await g.sources.erase("import");
   const plan = await g.sources.erase("crm", { dry_run: true });
   const done = await g.sources.erase("crm");
   const errors: unknown[] = [];
