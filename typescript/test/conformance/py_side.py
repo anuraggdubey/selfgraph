@@ -8422,6 +8422,7 @@ async def export_round_trip(graph):
     )
     await g.insert.facts(EXPORT_FACTS, source_id="hr", placeholders=True)
     await g.insert.facts(EXPORT_LATER)
+    await g.maintenance.migrate_attributes("Person", "default", key="nickname", dry_run=False)
     first = await g.export_facts()
     await back.insert.facts(first, placeholders=True)
     second = await back.export_facts()

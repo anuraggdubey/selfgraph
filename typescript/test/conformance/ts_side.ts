@@ -8986,6 +8986,7 @@ async function exportRoundTrip(graph: SelfGraph): Promise<{ first: Extraction; s
   const back = new SelfGraph(graph.store, { namespace: `${graph.namespace}_export_back`, ...options });
   await g.insert.facts(EXPORT_FACTS, { source_id: "hr", placeholders: true });
   await g.insert.facts(EXPORT_LATER);
+  await g.maintenance.migrateAttributes("Person", "default", { key: "nickname", dry_run: false });
   const first = await g.exportFacts();
   await back.insert.facts(first, { placeholders: true });
   const second = await back.exportFacts();

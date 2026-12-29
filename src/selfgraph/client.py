@@ -2304,6 +2304,7 @@ class SelfGraph:
                 else {eid: [list(s)] * len(stating) for eid, s in resolution.entity_via.items()},
                 marks=await candidate_marks(tx, ns, resolution) if resolution and source_id is not None else None,
                 sourced=source_id is not None,
+                exported_at=facts.exported_at,
             )
             report(0)
             if missing:

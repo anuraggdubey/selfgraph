@@ -566,6 +566,16 @@ def _json_equal(left: object, right: object) -> bool:
     return isinstance(left, bool) == isinstance(right, bool) and left == right
 
 
+def _overlay_props(base: Mapping[str, Any] | None, values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Overlay stored property values, including explicit nulls from an export.
+
+    @param base (Mapping[str, Any] | None): the existing properties, or None for a new entity.
+    @param values (Mapping[str, Any] | None): the supplied properties.
+    @return (dict[str, Any]): the combined properties in their stored form.
+    """
+    return {**(base or {}), **_canon_props(values)}
+
+
 def _merge_props(
     base: Mapping[str, Any] | None, changes: Mapping[str, Any] | None, removed: Iterable[str] = ()
 ) -> dict[str, Any]:
@@ -576,7 +586,7 @@ def _merge_props(
     @param removed (Iterable[str]): further keys to drop.
     @return (dict[str, Any]): the merged properties, with no None-valued key from the changes.
     """
-    merged = {**(base or {}), **_canon_props(changes)}
+    merged = _overlay_props(base, changes)
     for key in [*(k for k, v in (changes or {}).items() if v is None), *removed]:
         merged.pop(key, None)
     return merged
@@ -2016,7 +2026,7 @@ async def keep_newer(
         merged = {
             "aliases": _alias_list(held.name, [*held.aliases, *ent.aliases, ent.name]),
             "external_ids": {**held.external_ids, **ent.external_ids},
-            "properties": _merge_props(held.properties, ent.properties),
+            "properties": _overlay_props(held.properties, ent.properties),
         }
         if differ := [name for name, value in merged.items() if not _json_equal(value, getattr(held, name))]:
             found.append(_stored_kept("entity", eid, differ))
@@ -2394,6 +2404,7 @@ async def upsert_entities(
     moving: bool = False,
     marks: Mapping[str, Mapping[str, Any]] | None = None,
     sourced: bool | None = None,
+    exported_at: datetime | None = None,
 ) -> list[Entity]:
     """Insert-semantics upsert of many entities: keep stored names, record new surface forms as aliases, merge the rest.
 
@@ -2413,6 +2424,7 @@ async def upsert_entities(
     @param marks (Mapping[str, Mapping[str, Any]] | None): alias marks to add to each entity (see alias_marks), by id.
     @param sourced (bool | None): True marks the aliases an entity did not have yet as added by a source, False is a
         write by hand, which takes the marks off the aliases it gives, and None leaves them.
+    @param exported_at (datetime | None): when the facts were exported, or None for ordinary property updates.
     @return (list[Entity]): each input's stored entity, in input order.
     """
     keyed = []
@@ -2454,6 +2466,7 @@ async def upsert_entities(
     )
 
     current: dict[str, Entity] = dict(stored)
+    merge = _overlay_props if exported_at is not None else _merge_props
     writes: dict[str, dict] = {}
     out: list[Entity] = []
     for eid, etype, ename, ent in keyed:
@@ -2461,6 +2474,7 @@ async def upsert_entities(
         prev = current.get(eid)
         sources = counts.pop(eid, prev.source_count if prev is not None else 0)
         if prev is None or prev.placeholder:
+            merged_properties = merge(None, ent.properties)
             props = encode_entity_props(
                 ns=ns,
                 id=eid,
@@ -2468,20 +2482,20 @@ async def upsert_entities(
                 name=ename,
                 aliases=_alias_list(ename, ent.aliases),
                 external_ids=dict(ent.external_ids),
-                properties=_merge_props(None, ent.properties),
+                properties=merged_properties,
                 source_count=sources,
                 created_at=created_at if prev is None else prev.created_at,
                 updated_at=created_at,
                 relevance=None if prev is None else prev.relevance,
                 relevance_at=None if prev is None else prev.relevance_at,
-            ) | property_history(raw.get(eid), _merge_props(None, ent.properties), created_at)
+            ) | property_history(raw.get(eid), merged_properties, created_at)
         else:
             if etype not in schema_types:
                 etype = prev.type
             name = _clean_text(prev.name) or ename
             merged_aliases = _alias_list(name, [*prev.aliases, *ent.aliases, ename])
             merged_external = {**prev.external_ids, **ent.external_ids}
-            merged_properties = _merge_props(prev.properties, ent.properties)
+            merged_properties = merge(prev.properties, ent.properties)
             if (
                 etype == prev.type
                 and name == prev.name
