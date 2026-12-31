@@ -8189,6 +8189,13 @@ async function searchHits(graph: SelfGraph): Promise<Record<string, unknown>> {
   const seeded = await g.retrieve("charge card", { rerank: "lexical", explain: true });
   out.explained_seeds = seeded.seeds.map((s) => [s.id, s.parts ?? null]);
   out.rerank_scores = seeded.context_records.map((r) => [r.id, r.score, r.start_offset, r.metadata]);
+  for (const id of ["place:b", "place:a"]) await g.entities.create("North depot", "Place", { id });
+  await g.relations.create("place:b", "KNOWS", "person:ann");
+  await g.maintenance.decay({ dry_run: false });
+  for (const k of [1, 2]) {
+    const result = await g.search("North depot", { k, kinds: ["entity"], seeds: "bm25", rerank: "off" });
+    out[`entity_tie_${k}`] = result.hits.map((h) => [h.id, h.score]);
+  }
   const acc = new SelfGraph(graph.store, { namespace: `${graph.namespace}_acc` });
   const corpus = [
     "kappa beta epsilon beta theta theta theta.",

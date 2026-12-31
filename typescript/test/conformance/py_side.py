@@ -7609,6 +7609,13 @@ async def search_hits(graph):
     seeded = await g.retrieve("charge card", rerank="lexical", explain=True)
     out["explained_seeds"] = [[s.id, s.parts and s.parts.model_dump()] for s in seeded.seeds]
     out["rerank_scores"] = [[r.id, r.score, r.start_offset, r.metadata] for r in seeded.context_records]
+    for eid in ("place:b", "place:a"):
+        await g.entities.create("North depot", "Place", id=eid)
+    await g.relations.create("place:b", "KNOWS", "person:ann")
+    await g.maintenance.decay(dry_run=False)
+    for k in (1, 2):
+        result = await g.search("North depot", k=k, kinds=["entity"], seeds="bm25", rerank="off")
+        out[f"entity_tie_{k}"] = [[h.id, h.score] for h in result.hits]
     acc = SelfGraph(store=graph.store, namespace=f"{graph.namespace}_acc")
     for i, body in enumerate(
         (
